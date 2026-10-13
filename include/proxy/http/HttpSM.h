@@ -714,6 +714,7 @@ public:
   ink_hrtime get_server_inactivity_timeout();
   ink_hrtime get_server_active_timeout();
   ink_hrtime get_server_connect_timeout();
+  ink_hrtime get_server_response_header_timeout();
   void       rewind_state_machine();
 
 private:

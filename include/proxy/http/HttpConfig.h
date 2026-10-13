@@ -743,6 +743,7 @@ struct OverridableHttpConfigParams {
   MgmtInt transaction_no_activity_timeout_in  = 30;
   MgmtInt transaction_no_activity_timeout_out = 30;
   MgmtInt transaction_active_timeout_out      = 0;
+  MgmtInt server_response_header_timeout      = 0;
   MgmtInt transaction_active_timeout_in       = 900;
   MgmtInt websocket_active_timeout            = 3600;
   MgmtInt websocket_inactive_timeout          = 600;

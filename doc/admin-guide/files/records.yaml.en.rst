@@ -2267,6 +2267,22 @@ HTTP Connection Timeouts
 
    See :ref:`admin-performance-timeouts` for more discussion on |TS| timeouts.
 
+.. ts:cv:: CONFIG proxy.config.http.server_response_header_timeout INT 0
+   :reloadable:
+   :overridable:
+
+   Specifies how long, in seconds, |TS| waits for the first byte of the origin server's response after it has
+   sent the request. If the request has a body, the timeout starts once the body has been sent. Once the first
+   byte of the response arrives, :ts:cv:`proxy.config.http.transaction_no_activity_timeout_out` applies for the
+   rest of the transaction. A value of ``0`` uses
+   :ts:cv:`proxy.config.http.transaction_no_activity_timeout_out` for this wait as well.
+
+   This timeout applies to reused (pooled) origin connections as well as new ones, whereas
+   :ts:cv:`proxy.config.http.connect_attempts_timeout` only covers establishing a new connection. Like an
+   inactivity timeout, it is restarted by any activity on the connection, such as writing the request.
+
+   See :ref:`admin-performance-timeouts` for more discussion on |TS| timeouts.
+
 .. ts:cv:: CONFIG proxy.config.websocket.no_activity_timeout INT 600
    :reloadable:
    :overridable:

@@ -276,6 +276,17 @@ HttpSM::get_server_connect_timeout()
   return retval;
 }
 
+// Applies while waiting for the first byte of the origin response, after the request has been sent.
+// Falls back to the inactivity timeout when unset.
+ink_hrtime
+HttpSM::get_server_response_header_timeout()
+{
+  if (t_state.txn_conf->server_response_header_timeout > 0) {
+    return HRTIME_SECONDS(t_state.txn_conf->server_response_header_timeout);
+  }
+  return get_server_inactivity_timeout();
+}
+
 HttpSM::HttpSM() : Continuation(nullptr), vc_table(this) {}
 
 HttpSM::~HttpSM()
@@ -3218,6 +3229,10 @@ HttpSM::tunnel_handler_post(int event, void *data)
       compute_request_body_digest();
       call_transact_and_set_next_state(HttpTransact::HandleRequestBufferDone);
       break;
+    }
+    // Now waiting on the origin to start its response
+    if (server_txn != nullptr && server_response_hdr_bytes == 0) {
+      server_txn->set_inactivity_timeout(get_server_response_header_timeout());
     }
     // Is the response header ready and waiting?
     // If so, go ahead and do the hook processing
@@ -7577,10 +7592,8 @@ HttpSM::setup_server_send_request()
   milestones[TS_MILESTONE_SERVER_BEGIN_WRITE] = ink_get_hrtime();
   server_entry->write_vio                     = server_entry->vc->do_io_write(this, hdr_length, buf_start);
 
-  // Make sure the VC is using correct timeouts.  We may be reusing a previously used server session
-  server_txn->set_inactivity_timeout(get_server_inactivity_timeout());
-
-  // Go on and set up the read response header too
+  // Go on and set up the read response header too.  This also resets the timeouts, since we may be
+  // reusing a previously used server session.
   setup_server_read_response_header();
 }
 
@@ -7612,6 +7625,10 @@ HttpSM::setup_server_read_response_header()
   http_parser_clear(&http_parser);
   server_response_hdr_bytes                        = 0;
   milestones[TS_MILESTONE_SERVER_READ_HEADER_DONE] = 0;
+
+  // Reset to the inactivity timeout on the first response byte in state_read_server_response_header().  A request
+  // body tunnel uses the inactivity timeout until the body has been sent.
+  server_txn->set_inactivity_timeout(get_server_response_header_timeout());
 
   // The tunnel from OS to UA is now setup.  Ready to read the response
   server_entry->read_vio = server_txn->do_io_read(this, INT64_MAX, server_txn->get_remote_reader()->mbuf);
