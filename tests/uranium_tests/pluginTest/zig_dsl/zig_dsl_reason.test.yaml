@@ -1,0 +1,103 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# setReason in the two hooks that see a response. A reason read_response
+# gives the origin's response is the one the client gets; send_response's
+# applies last. An empty value leaves the reason as it was.
+
+urtest:
+  description: "Verify zig_dsl setReason replaces a response's reason phrase"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-reason-origin"}
+  client: {name: "zig-dsl-reason-client"}
+  ats:
+    name: "zig-dsl-reason-ts"
+    inline_config_files:
+      reason.zig: |
+        const ats = @import("ats");
+
+        pub fn read_response(resp: ats.ServerResponse) void {
+            if (resp.status().in(500, 599)) {
+                resp.setReason("Origin Trouble");
+            }
+        }
+
+        pub fn send_response(resp: ats.ClientResponse, req: ats.ClientRequest) void {
+            resp.setReason(req.header("X-Reason"));
+        }
+    remap_config:
+      - "map http://reason.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=reason.zig"
+
+sessions:
+  - transactions:
+      # No X-Reason: the empty value leaves the origin's reason.
+      - all: {headers: {fields: [[uuid, zig-dsl-reason-kept]]}}
+        client-request:
+          method: GET
+          url: /kept
+          version: "1.1"
+          headers: {fields: [[Host, reason.example]]}
+        server-response:
+          status: 200
+          reason: OK
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          reason: "OK"
+      # send_response's reason, from the request.
+      - all: {headers: {fields: [[uuid, zig-dsl-reason-client]]}}
+        client-request:
+          method: GET
+          url: /client
+          version: "1.1"
+          headers: {fields: [[Host, reason.example], [X-Reason, Quite Fine]]}
+        server-response:
+          status: 200
+          reason: OK
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          reason: "Quite Fine"
+      # read_response's reason reaches the client.
+      - all: {headers: {fields: [[uuid, zig-dsl-reason-origin]]}}
+        client-request:
+          method: GET
+          url: /origin
+          version: "1.1"
+          headers: {fields: [[Host, reason.example]]}
+        server-response:
+          status: 503
+          reason: Service Unavailable
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 503
+          reason: "Origin Trouble"
+      # send_response runs after read_response, so its reason wins.
+      - all: {headers: {fields: [[uuid, zig-dsl-reason-last]]}}
+        client-request:
+          method: GET
+          url: /last
+          version: "1.1"
+          headers: {fields: [[Host, reason.example], [X-Reason, Try Later]]}
+        server-response:
+          status: 503
+          reason: Service Unavailable
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 503
+          reason: "Try Later"

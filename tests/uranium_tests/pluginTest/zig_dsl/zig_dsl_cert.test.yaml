@@ -1,0 +1,126 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+# The client's certificate (ssl/zig_dsl_client.pem, signed by
+# ssl/zig_dsl_ca.pem) carries a subject alternative name of each kind;
+# Traffic Server's own is the default test certificate, which has none.
+
+meta: {version: "1.0"}
+
+urtest:
+  description: "Verify zig_dsl reads the client connection's certificates"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-cert-origin"}
+  client:
+    name: "zig-dsl-cert-client"
+    process_config:
+      ssl_cert: "ssl/zig_dsl_client.pem"
+  ats:
+    name: "zig-dsl-cert-ts"
+    process_config: {enable_tls: true, enable_cache: false}
+    copy_to_ssl_dir: ["ssl/zig_dsl_ca.pem"]
+    records_config:
+      proxy.config.ssl.CA.cert.path: "{ATS_SSL_DIR}"
+      proxy.config.ssl.CA.cert.filename: "zig_dsl_ca.pem"
+      # MODERATE: a certificate the client presents is verified, and the
+      # plain-HTTP session has none.
+      proxy.config.ssl.client.certification_level: 1
+    inline_config_files:
+      cert.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (!req.clientCert(.pem).exists()) {
+                req.setHeader("X-No-Client-Cert", "1");
+            }
+            req.setHeader("X-Pem", req.clientCert(.pem));
+            req.setHeader("X-Signature", req.clientCert(.signature));
+            req.setHeader("X-Subject", req.clientCert(.subject));
+            req.setHeader("X-Issuer", req.clientCert(.issuer));
+            req.setHeader("X-Serial", req.clientCert(.serial));
+            req.setHeader("X-Dates", .{ req.clientCert(.not_before), " - ", req.clientCert(.not_after) });
+            req.setHeader("X-Version", req.clientCert(.version));
+            req.setHeader("X-San-Dns", req.clientCert(.san_dns));
+            req.setHeader("X-San-Ip", req.clientCert(.san_ip));
+            req.setHeader("X-San-Email", req.clientCert(.san_email));
+            req.setHeader("X-San-Uri", req.clientCert(.san_uri));
+            if (req.clientCert(.san_dns).matches("(^|;)api\\.example\\.com($|;)")) {
+                req.setHeader("X-Api-Client", "1");
+            }
+            req.setHeader("X-Local-Subject", req.localCert(.subject));
+            if (!req.localCert(.san_dns).exists()) {
+                req.setHeader("X-Local-No-Dns", "1");
+            }
+        }
+    remap_config:
+      - "map https://cert.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=cert.zig"
+      - "map http://cert.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=cert.zig"
+
+sessions:
+  - protocol:
+      stack: https
+      tls: {sni: "cert.example"}
+    transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-cert-mtls]]}}
+        client-request:
+          method: GET
+          url: /
+          version: "1.1"
+          headers: {fields: [[Host, cert.example]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-No-Client-Cert, {as: absent}]
+              # PEM's newlines become spaces; the last is trimmed from the field.
+              - [X-Pem, {value: "-----BEGIN CERTIFICATE----- MIICPTCCAeOgAwIBAgICWhcwCgYIKoZIzj0EAwIwMTEVMBMGA1UECgwMemlnX2Rz bCB0ZXN0MRgwFgYDVQQDDA96aWdfZHNsIHRlc3QgQ0EwIBcNMjYxMjE1MTYxNDQy WhgPMjEyNjExMjExNjE0NDJaMDAxFTATBgNVBAoMDHppZ19kc2wgdGVzdDEXMBUG A1UEAwwOemlnX2RzbCBjbGllbnQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASL awIu987cp9NCwEayq+kCVEdN4y53GEVmW17xYSHIt3qDJh32fKk74lD4GWo3ow91 xfdVnZgr976UGfI1ZyuXo4HpMIHmMAkGA1UdEwQCMAAwDgYDVR0PAQH/BAQDAgeA MBMGA1UdJQQMMAoGCCsGAQUFBwMCMHQGA1UdEQRtMGuCEmNsaWVudC5leGFtcGxl LmNvbYIPYXBpLmV4YW1wbGUuY29thwTAAAIKhxAgAQ24AAAAAAAAAAAAAAAQgQ9v cHNAZXhhbXBsZS5jb22GG3NwaWZmZTovL2V4YW1wbGUuY29tL2NsaWVudDAdBgNV HQ4EFgQUHS/eEyjWV7rVSSZFGE5FEsAja6gwHwYDVR0jBBgwFoAUb3agyTC7QI8R n7GduHfOQADONFswCgYIKoZIzj0EAwIDSAAwRQIhAJvYbupJ4X2zeaAIMTM4CDuk LZ9q5NcSzQrUUeujKLakAiAVMn8MjNaeRKbB54jckx+8KdUewEWXwACUtqx2WmHZ 6g== -----END CERTIFICATE-----", as: equal}]
+              - [X-Signature, {value: "30450221009BD86EEA49E17DB379A008313338083BA42D9F6AE4D712CD0AD451EBA328B6A4022015327F0C8CD69E44A6C1E788DC931FBC29D51EC04597C00094B6AC765A61D9EA", as: equal}]
+              - [X-Subject, {value: "O = zig_dsl test, CN = zig_dsl client", as: equal}]
+              - [X-Issuer, {value: "O = zig_dsl test, CN = zig_dsl test CA", as: equal}]
+              - [X-Serial, {value: "5A17", as: equal}]
+              - [X-Dates, {value: "Dec 15 16:14:42 2026 GMT - Nov 21 16:14:42 2126 GMT", as: equal}]
+              # X.509's 0-based version: 2 is v3.
+              - [X-Version, {value: "2", as: equal}]
+              - [X-San-Dns, {value: "client.example.com;api.example.com", as: equal}]
+              - [X-San-Ip, {value: "192.0.2.10;2001:db8::10", as: equal}]
+              - [X-San-Email, {value: "ops@example.com", as: equal}]
+              - [X-San-Uri, {value: "spiffe://example.com/client", as: equal}]
+              - [X-Api-Client, {value: "1", as: equal}]
+              - [X-Local-Subject, {value: "C = IE, ST = Dublin, L = Dublin, O = example.com, OU = example.com, CN = example.com", as: equal}]
+              - [X-Local-No-Dns, {value: "1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+
+  - transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-cert-plain]]}}
+        client-request:
+          method: GET
+          url: /
+          version: "1.1"
+          headers: {fields: [[Host, cert.example]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-No-Client-Cert, {value: "1", as: equal}]
+              - [X-Subject, {value: "", as: equal}]
+              - [X-Local-Subject, {value: "", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200

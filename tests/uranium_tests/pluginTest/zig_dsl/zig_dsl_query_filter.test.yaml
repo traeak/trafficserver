@@ -1,0 +1,241 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# Cache keys built from some of the query's parameters. Each miss checks that
+# the origin still gets the whole query, and each hit that a parameter the key
+# leaves out doesn't matter. The last host keys the same request with
+# cachekey.so's matching options, which must give the same key.
+
+urtest:
+  description: "Verify zig_dsl query filters in cache keys"
+  requires: {plugins: [zig_dsl.so, cachekey.so]}
+  server: {name: "zig-dsl-query-filter-origin"}
+  client: {name: "zig-dsl-query-filter-client"}
+  ats:
+    name: "zig-dsl-query-filter-ts"
+    process_config: {enable_cache: true}
+    inline_config_files:
+      filter.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.path().startsWith("without/")) {
+                req.setCacheKey(.{ "/key/", req.path(), "?", req.query().without(.{ "utm_source", "utm_medium" }) });
+            } else if (req.path().startsWith("only/")) {
+                req.setCacheKey(.{ "/key/", req.path(), "?", req.query().only(.{ "id", "v" }) });
+            } else if (req.path().startsWith("nomatch/")) {
+                req.setCacheKey(.{ "/key/", req.path(), "?", req.sortedQuery().withoutMatching("^utm_") });
+            } else {
+                req.setCacheKey(.{ "/key/", req.path(), "?", req.sortedQuery().onlyMatching("^(id|v)$") });
+            }
+        }
+
+        pub fn send_response(resp: ats.ClientResponse) void {
+            resp.setHeader("X-Cache", ats.cacheStatus());
+            resp.setHeader("X-Cache-Key", ats.cacheKey());
+        }
+      report.zig: |
+        const ats = @import("ats");
+
+        const cachekey = ats.plugin("cachekey.so", .{
+            "--static-prefix=/key",
+            "--exclude-match-params=^utm_",
+            "--sort-params=true",
+        });
+
+        pub fn remap(req: ats.ClientRequest) void {
+            cachekey.run();
+        }
+
+        pub fn send_response(resp: ats.ClientResponse) void {
+            resp.setHeader("X-Cache", ats.cacheStatus());
+            resp.setHeader("X-Cache-Key", ats.cacheKey());
+        }
+    remap_config:
+      - "map http://filter.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=filter.zig"
+      - "map http://cachekey.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/other/ @plugin=zig_dsl.so @pparam=report.zig"
+
+sessions:
+  - transactions:
+      # Named parameters, one of them escaped, stay out of the key.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-without-miss]]}}
+        client-request:
+          method: GET
+          url: "/without/a?v=2&utm_source=x&id=7&%75tm_medium=y"
+          version: "1.1"
+          headers: {fields: [[Host, filter.example]]}
+        proxy-request:
+          url: [[path, {value: "/without/a", as: equal}], [query, {value: "v=2&utm_source=x&id=7&%75tm_medium=y", as: equal}]]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+              - [X-Cache-Key, {value: "/key/without/a?v=2&id=7", as: equal}]
+
+      # so other values of them hit it.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-without-hit]]}}
+        client-request:
+          method: GET
+          url: "/without/a?utm_source=z&v=2&id=7"
+          version: "1.1"
+          headers: {fields: [[Host, filter.example]]}
+        proxy-request:
+          expect: absent
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: hit-fresh, as: equal}]
+              - [X-Cache-Key, {value: "/key/without/a?v=2&id=7", as: equal}]
+
+      # A parameter the key keeps makes another object.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-without-other]]}}
+        client-request:
+          method: GET
+          url: "/without/a?v=3&utm_source=x&id=7"
+          version: "1.1"
+          headers: {fields: [[Host, filter.example]]}
+        proxy-request:
+          url: [[path, {value: "/without/a", as: equal}], [query, {value: "v=3&utm_source=x&id=7", as: equal}]]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+              - [X-Cache-Key, {value: "/key/without/a?v=3&id=7", as: equal}]
+
+      # Only the named parameters are in the key.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-only-miss]]}}
+        client-request:
+          method: GET
+          url: "/only/a?v=2&x=1&id=7"
+          version: "1.1"
+          headers: {fields: [[Host, filter.example]]}
+        proxy-request:
+          url: [[path, {value: "/only/a", as: equal}], [query, {value: "v=2&x=1&id=7", as: equal}]]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+              - [X-Cache-Key, {value: "/key/only/a?v=2&id=7", as: equal}]
+
+      # so any other parameter hits it.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-only-hit]]}}
+        client-request:
+          method: GET
+          url: "/only/a?v=2&id=7&y=9"
+          version: "1.1"
+          headers: {fields: [[Host, filter.example]]}
+        proxy-request:
+          expect: absent
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: hit-fresh, as: equal}]
+              - [X-Cache-Key, {value: "/key/only/a?v=2&id=7", as: equal}]
+
+      # A pattern drops names, and the rest are sorted.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-nomatch-miss]]}}
+        client-request:
+          method: GET
+          url: "/nomatch/a?v=2&utm_campaign=z&id=7"
+          version: "1.1"
+          headers: {fields: [[Host, filter.example]]}
+        proxy-request:
+          url: [[path, {value: "/nomatch/a", as: equal}], [query, {value: "v=2&utm_campaign=z&id=7", as: equal}]]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+              - [X-Cache-Key, {value: "/key/nomatch/a?id=7&v=2", as: equal}]
+
+      # so neither the order nor a dropped parameter matters.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-nomatch-hit]]}}
+        client-request:
+          method: GET
+          url: "/nomatch/a?id=7&utm_term=q&v=2"
+          version: "1.1"
+          headers: {fields: [[Host, filter.example]]}
+        proxy-request:
+          expect: absent
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: hit-fresh, as: equal}]
+              - [X-Cache-Key, {value: "/key/nomatch/a?id=7&v=2", as: equal}]
+
+      # A pattern keeps names. With none left, core drops the empty query.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-match-miss]]}}
+        client-request:
+          method: GET
+          url: "/match/a?session=1"
+          version: "1.1"
+          headers: {fields: [[Host, filter.example]]}
+        proxy-request:
+          url: [[path, {value: "/match/a", as: equal}], [query, {value: "session=1", as: equal}]]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+              - [X-Cache-Key, {value: "/key/match/a", as: equal}]
+
+      # cachekey.so gives the key the withoutMatching rule does.
+      - all: {headers: {fields: [[uuid, zig-dsl-query-filter-cachekey]]}}
+        client-request:
+          method: GET
+          url: "/nomatch/a?v=2&utm_campaign=z&id=7"
+          version: "1.1"
+          headers: {fields: [[Host, cachekey.example]]}
+        proxy-request:
+          url: [[path, {value: "/other/nomatch/a", as: equal}], [query, {value: "v=2&utm_campaign=z&id=7", as: equal}]]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+              - [X-Cache-Key, {value: "/key/other/nomatch/a?id=7&v=2", as: equal}]

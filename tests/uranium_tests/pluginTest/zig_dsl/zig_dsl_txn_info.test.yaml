@@ -1,0 +1,119 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# The transaction's ids, its connections' counts and random numbers, read
+# from core. Ids change every run, so they are only checked present; the
+# counts are known on a session of two transactions, and ats.random(1) can
+# only draw 0.
+
+urtest:
+  description: "Verify zig_dsl transaction ids, counts and ats.random()"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-txn-info-origin"}
+  client: {name: "zig-dsl-txn-info-client"}
+  ats:
+    name: "zig-dsl-txn-info-ts"
+    inline_config_files:
+      info.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            req.setHeader("X-Txn-Id", ats.txnId());
+            req.setHeader("X-Session-Id", ats.sessionId());
+            req.setHeader("X-Request-Id", ats.uniqueId());
+            req.setHeader("X-Txn-Count", ats.txnCount());
+            if (ats.txnCount().eql(1)) {
+                req.setHeader("X-First", "yes");
+            }
+            if (ats.random(1).eql(0)) {
+                req.setHeader("X-Roll", ats.random(1));
+            }
+        }
+
+        pub fn send_request(sreq: ats.ServerRequest) void {
+            sreq.setHeader("X-Origin-Txns", ats.serverTxnCount());
+            if (ats.serverTxnCount().in(1, 65535)) {
+                sreq.setHeader("X-Origin-Reused", "yes");
+            }
+        }
+
+        pub fn send_response(resp: ats.ClientResponse) void {
+            resp.setHeader("X-Process-Id", ats.processId());
+            if (ats.random(100).in(0, 99)) {
+                resp.setHeader("X-Sampled", "yes");
+            }
+        }
+    remap_config:
+      - "map http://info.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=info.zig"
+
+sessions:
+  - transactions:
+      # The first transaction on the client connection, on a new connection
+      # to the origin.
+      - all: {headers: {fields: [[uuid, zig-dsl-txn-info-first]]}}
+        client-request:
+          method: GET
+          url: /a
+          version: "1.1"
+          headers: {fields: [[Host, info.example]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Txn-Id, {as: present}]
+              - [X-Session-Id, {as: present}]
+              - [X-Request-Id, {value: "-", as: contains}]
+              - [X-Txn-Count, {value: "1", as: equal}]
+              - [X-First, {value: "yes", as: equal}]
+              - [X-Roll, {value: "0", as: equal}]
+              - [X-Origin-Txns, {value: "0", as: equal}]
+              - [X-Origin-Reused, {as: absent}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Process-Id, {as: present}]
+              - [X-Sampled, {value: "yes", as: equal}]
+
+      # The second on the same client connection reuses the one to the
+      # origin.
+      - all: {headers: {fields: [[uuid, zig-dsl-txn-info-second]]}}
+        client-request:
+          method: GET
+          url: /b
+          version: "1.1"
+          headers: {fields: [[Host, info.example]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Txn-Count, {value: "2", as: equal}]
+              - [X-First, {as: absent}]
+              - [X-Origin-Txns, {value: "1", as: equal}]
+              - [X-Origin-Reused, {value: "yes", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Process-Id, {as: present}]

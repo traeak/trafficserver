@@ -1,0 +1,321 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# Rules plugin.config loads, which run for every transaction. The requests are
+# origin-form, whose URL names no host or port until remap, so global.zig's
+# host() and port() come from the Host header. closed.zig is a second file, so
+# this also checks that both run, in plugin.config's order. A remap rule's rules
+# see what read_request left on the transaction.
+
+urtest:
+  description: "Verify zig_dsl rules loaded from plugin.config"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-global-origin"}
+  client: {name: "zig-dsl-global-client"}
+  ats:
+    name: "zig-dsl-global-ts"
+    process_config: {enable_cache: false}
+    plugin_config: ["zig_dsl.so global.zig", "zig_dsl.so closed.zig"]
+    inline_config_files:
+      global.zig: |
+        const ats = @import("ats");
+        const tier = ats.state("tier");
+
+        pub fn read_request(req: ats.ClientRequest) void {
+            req.setHeader("X-Seen", .{ req.scheme(), " ", req.host(), " ", req.port(), " ", req.path() });
+            req.setHeader("X-Order", "global");
+            tier.set("gold");
+            if (req.path().startsWith("denied/")) {
+                ats.setHttpCntl(.skip_remap, true);
+                req.respond(403, "go away\n", "text/plain");
+            } else if (req.path().startsWith("move/")) {
+                req.setHost("moved.example");
+                req.setPath("moved/a");
+            } else if (req.path().startsWith("host-header/")) {
+                req.setHeader("X-Before", .{ req.host(), " ", req.host() });
+                req.setHeader("Host", "longer-moved.example:80");
+                req.setHeader("X-After", .{ req.host(), " ", req.port() });
+            } else if (req.path().startsWith("empty/")) {
+                req.respond(404, "", "text/plain");
+            } else if (req.path().startsWith("acl/")) {
+                req.setEffectiveAddress("203.0.113.5");
+            } else if (req.path().startsWith("port/")) {
+                req.setPort(8081);
+            } else if (req.path().startsWith("keep-port/")) {
+                req.setHost("ported.example");
+            } else if (req.path().startsWith("direct/")) {
+                ats.setHttpCntl(.skip_remap, true);
+                req.setUrl("http://127.0.0.1:{SERVER_HTTP_PORT}/skipped?a=1");
+            }
+        }
+
+        pub fn send_request(sreq: ats.ServerRequest) void {
+            sreq.setHeader("X-Send-Request", "global");
+        }
+
+        pub fn post_remap(req: ats.ClientRequest) void {
+            req.setHeader("X-Post-Remap", .{ req.host(), " ", req.path(), " ", ats.pristineUrl(.host), " ", ats.pristineUrl(.path), " ", req.header("X-Tier") });
+        }
+
+        pub fn read_response(resp: ats.ServerResponse) void {
+            resp.setHeader("X-Read-Response", "global");
+        }
+
+        pub fn send_response(resp: ats.ClientResponse) void {
+            resp.setHeader("X-Send-Response", "global");
+        }
+      closed.zig: |
+        const ats = @import("ats");
+        pub const on_error = .fail_closed;
+
+        pub fn read_request(req: ats.ClientRequest) void {
+            req.setHeader("X-Order", .{ req.header("X-Order"), ",closed" });
+            if (req.header("X-New-Path").exists()) {
+                req.setPath(req.header("X-New-Path"));
+            }
+        }
+
+        pub fn post_remap(req: ats.ClientRequest) void {
+            if (req.header("X-Key").exists()) {
+                req.setCacheKey(req.header("X-Key"));
+            }
+        }
+      remap.zig: |
+        const ats = @import("ats");
+        const tier = ats.state("tier");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            req.setHeader("X-Tier", tier);
+        }
+
+        pub fn send_response(resp: ats.ClientResponse) void {
+            resp.setHeader("X-Send-Response", .{ resp.header("X-Send-Response"), ",remap" });
+        }
+    records_config:
+      proxy.config.acl.subjects: "PLUGIN,PEER"
+    remap_config:
+      - "map http://acl.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/acl/ @action=deny @src_ip=203.0.113.5"
+      - "map http://plain.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/plain/ @plugin=zig_dsl.so @pparam=remap.zig"
+      - "map http://moved.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/to-moved/"
+      - "map http://longer-moved.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/to-longer/"
+      - "map http://plain.example:8081/ http://127.0.0.1:{SERVER_HTTP_PORT}/to-port/"
+      - "map http://ported.example:8082/ http://127.0.0.1:{SERVER_HTTP_PORT}/to-ported/"
+
+sessions:
+  - transactions:
+      # Every hook runs, before the remap rule's rules, which see the state.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-plain]]}}
+        client-request:
+          method: GET
+          url: "/a"
+          version: "1.1"
+          headers: {fields: [[Host, plain.example]]}
+        proxy-request:
+          url: [[path, {value: "/plain/a", as: equal}]]
+          headers:
+            fields:
+              - [X-Seen, {value: "http plain.example 80 a", as: equal}]
+              - [X-Order, {value: "global,closed", as: equal}]
+              - [X-Tier, {value: "gold", as: equal}]
+              - [X-Post-Remap, {value: "127.0.0.1 plain/a plain.example a gold", as: equal}]
+              - [X-Send-Request, {value: "global", as: equal}]
+        server-response: {status: 200, reason: OK, headers: {fields: [[Content-Length, 0]]}}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Read-Response, {value: "global", as: equal}]
+              - [X-Send-Response, {value: "global,remap", as: equal}]
+
+      # A new host and path choose the remap rule.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-move]]}}
+        client-request:
+          method: GET
+          url: "/move/x"
+          version: "1.1"
+          headers: {fields: [[Host, plain.example]]}
+        proxy-request:
+          url: [[path, {value: "/to-moved/moved/a", as: equal}]]
+          headers:
+            fields:
+              - [X-Seen, {value: "http plain.example 80 move/x", as: equal}]
+        server-response: {status: 200, reason: OK, headers: {fields: [[Content-Length, 0]]}}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Send-Response, {value: "global", as: equal}]
+
+      # So does a new Host header.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-host-header]]}}
+        client-request:
+          method: GET
+          url: "/host-header/x"
+          version: "1.1"
+          headers: {fields: [[Host, plain.example]]}
+        proxy-request:
+          url: [[path, {value: "/to-longer/host-header/x", as: equal}]]
+          headers:
+            fields:
+              - [X-Before, {value: "plain.example plain.example", as: equal}]
+              - [X-After, {value: "longer-moved.example 80", as: equal}]
+        server-response: {status: 200, reason: OK, headers: {fields: [[Content-Length, 0]]}}
+        proxy-response:
+          status: 200
+
+      # A new port keeps the host,
+      - all: {headers: {fields: [[uuid, zig-dsl-global-port]]}}
+        client-request:
+          method: GET
+          url: "/port/x"
+          version: "1.1"
+          headers: {fields: [[Host, plain.example]]}
+        proxy-request:
+          url: [[path, {value: "/to-port/port/x", as: equal}]]
+        server-response: {status: 200, reason: OK, headers: {fields: [[Content-Length, 0]]}}
+        proxy-response:
+          status: 200
+
+      # and a new host keeps the port.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-keep-port]]}}
+        client-request:
+          method: GET
+          url: "/keep-port/x"
+          version: "1.1"
+          headers: {fields: [[Host, "plain.example:8082"]]}
+        proxy-request:
+          url: [[path, {value: "/to-ported/keep-port/x", as: equal}]]
+          headers:
+            fields:
+              - [X-Seen, {value: "http plain.example 8082 keep-port/x", as: equal}]
+        server-response: {status: 200, reason: OK, headers: {fields: [[Content-Length, 0]]}}
+        proxy-response:
+          status: 200
+
+      # No remap rule has this host, nor needs to.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-direct]]}}
+        client-request:
+          method: GET
+          url: "/direct/x"
+          version: "1.1"
+          headers: {fields: [[Host, nowhere.example]]}
+        proxy-request:
+          url: [[path, {value: "/skipped", as: equal}], [query, {value: "a=1", as: equal}]]
+        server-response: {status: 200, reason: OK, headers: {fields: [[Content-Length, 0]]}}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Send-Response, {value: "global", as: equal}]
+
+      # The answer comes before remap, though the rules also skip it.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-denied]]}}
+        client-request:
+          method: GET
+          url: "/denied/x"
+          version: "1.1"
+          headers: {fields: [[Host, plain.example]]}
+        proxy-request: {expect: absent}
+        proxy-response:
+          status: 403
+          headers:
+            fields:
+              - [Content-Type, {value: "text/plain", as: equal}]
+              - [X-Send-Response, {value: "global", as: equal}]
+          content: {encoding: plain, data: "go away", verify: {as: contains}}
+
+      # Rules that fail closed before remap answer with a 500.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-fail]]}}
+        client-request:
+          method: GET
+          url: "/a"
+          version: "1.1"
+          headers: {fields: [[Host, plain.example], [X-New-Path, "a?b"]]}
+        proxy-request: {expect: absent}
+        proxy-response:
+          status: 500
+          headers:
+            fields:
+              - [X-Send-Response, {value: "global", as: equal}]
+
+      # So do those that fail after it.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-post-remap-fail]]}}
+        client-request:
+          method: GET
+          url: "/a"
+          version: "1.1"
+          headers: {fields: [[Host, plain.example], [X-Key, "a b"]]}
+        proxy-request: {expect: absent}
+        proxy-response:
+          status: 500
+          headers:
+            fields:
+              - [X-Send-Response, {value: "global,remap", as: equal}]
+
+      # The hooks run on a request no remap rule matches.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-unmapped]]}}
+        client-request:
+          method: GET
+          url: "/a"
+          version: "1.1"
+          headers: {fields: [[Host, nowhere.example]]}
+        proxy-request: {expect: absent}
+        proxy-response:
+          status: 404
+          headers:
+            fields:
+              - [X-Send-Response, {value: "global", as: equal}]
+
+      # An answer without a body.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-empty]]}}
+        client-request:
+          method: GET
+          url: "/empty/x"
+          version: "1.1"
+          headers: {fields: [[Host, plain.example]]}
+        proxy-request: {expect: absent}
+        proxy-response:
+          status: 404
+          headers:
+            fields:
+              - [X-Send-Response, {value: "global", as: equal}]
+
+  # Its own connection, which keeps the address the rules verify.
+  - transactions:
+      # A remap rule's ACL sees the address read_request gives the client.
+      - all: {headers: {fields: [[uuid, zig-dsl-global-acl-allowed]]}}
+        client-request:
+          method: GET
+          url: "/other/x"
+          version: "1.1"
+          headers: {fields: [[Host, acl.example]]}
+        proxy-request:
+          url: [[path, {value: "/acl/other/x", as: equal}]]
+        server-response: {status: 200, reason: OK, headers: {fields: [[Content-Length, 0]]}}
+        proxy-response:
+          status: 200
+
+      - all: {headers: {fields: [[uuid, zig-dsl-global-acl-denied]]}}
+        client-request:
+          method: GET
+          url: "/acl/x"
+          version: "1.1"
+          headers: {fields: [[Host, acl.example]]}
+        proxy-request: {expect: absent}
+        proxy-response:
+          status: 403

@@ -1,0 +1,127 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# The origin sees the result, so the proxy-request checks show what rules.zig did to real ATS headers.
+
+urtest:
+  description: "Verify rules loaded from a zig_dsl rules file change client request headers at remap"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-headers-origin"}
+  client: {name: "zig-dsl-headers-client"}
+  ats:
+    name: "zig-dsl-headers-ts"
+    process_config: {enable_cache: false}
+    records_config:
+      proxy.config.diags.debug.enabled: 1
+      proxy.config.diags.debug.tags: "zig_dsl"
+    # A relative rules path is resolved against the configuration directory.
+    inline_config_files:
+      rules.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.header("X-Zig-Dsl-Mode").eqlNoCase("rewrite")) {
+                req.setHeader("X-Zig-Dsl", "replaced");
+                req.rmHeader("X-Zig-Dsl-Remove");
+                req.addHeader("X-Zig-Dsl-Info", .{ "m=", req.method(), ";p=", req.path(), ";src=", req.header("X-Zig-Dsl-Source"), ";h=", req.host() });
+            } else {
+                req.addHeader("X-Zig-Dsl-Info", "skipped");
+            }
+        }
+    remap_config:
+      - "map http://example.com/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=rules.zig"
+    log_validation:
+      traffic_out:
+        contains:
+          - expression: "loaded .*/rules.zig: 7 remap ops"
+            description: "The rules file must load from the configuration directory"
+        excludes:
+          - expression: "plan stopped"
+            description: "The rules must complete on every transaction"
+
+sessions:
+  - transactions:
+      # The condition holds: the duplicated header collapses to one replaced field, the removed
+      # header is gone, and the built value reads the method, path, a client header and the host.
+      # Core applies the rule's target URL before remap plugins run, so the URL host is the
+      # origin's, not the example.com the client asked for.
+      - all: {headers: {fields: [[uuid, zig-dsl-rewrite]]}}
+        client-request:
+          method: GET
+          url: /a/b
+          version: "1.1"
+          headers:
+            fields:
+              - [Host, example.com]
+              - [X-Zig-Dsl-Mode, ReWrite]
+              - [X-Zig-Dsl, first]
+              - [X-Zig-Dsl, second]
+              - [X-Zig-Dsl-Remove, one]
+              - [X-Zig-Dsl-Remove, two]
+              - [X-Zig-Dsl-Source, client]
+        proxy-request:
+          headers:
+            fields:
+              - [X-Zig-Dsl, {value: "replaced", as: equal}]
+              - [X-Zig-Dsl-Remove, {as: absent}]
+              - [X-Zig-Dsl-Info, {value: "m=GET;p=a/b;src=client;h=127.0.0.1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response: {status: 200}
+
+      # The path of / is empty and a missing header adds nothing, so both parts are empty.
+      - all: {headers: {fields: [[uuid, zig-dsl-root]]}}
+        client-request:
+          method: GET
+          url: /
+          version: "1.1"
+          headers:
+            fields:
+              - [Host, example.com]
+              - [X-Zig-Dsl-Mode, rewrite]
+        proxy-request:
+          headers:
+            fields:
+              - [X-Zig-Dsl-Info, {value: "m=GET;p=;src=;h=127.0.0.1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response: {status: 200}
+
+      # The condition fails: only the else branch runs and the other headers pass through.
+      - all: {headers: {fields: [[uuid, zig-dsl-skip]]}}
+        client-request:
+          method: GET
+          url: /c
+          version: "1.1"
+          headers:
+            fields:
+              - [Host, example.com]
+              - [X-Zig-Dsl, kept]
+              - [X-Zig-Dsl-Remove, kept]
+        proxy-request:
+          headers:
+            fields:
+              - [X-Zig-Dsl, {value: "kept", as: equal}]
+              - [X-Zig-Dsl-Remove, {value: "kept", as: equal}]
+              - [X-Zig-Dsl-Info, {value: "skipped", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response: {status: 200}

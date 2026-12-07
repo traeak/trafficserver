@@ -1,0 +1,137 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# Internal headers, whose names start with @. Core never sends them, so the
+# rules copy what they read into ordinary headers. header_rewrite and cachekey
+# are called to show that other plugins read what the rules set, and the rules
+# what a plugin set. The client and the origin send @ headers of their own,
+# which the rules must never see.
+
+urtest:
+  description: "Verify zig_dsl shares internal @ headers with other plugins"
+  requires: {plugins: [zig_dsl.so, header_rewrite.so, cachekey.so]}
+  server: {name: "zig-dsl-internal-origin"}
+  client: {name: "zig-dsl-internal-client"}
+  ats:
+    name: "zig-dsl-internal-ts"
+    process_config: {enable_cache: true}
+    records_config:
+      proxy.config.diags.debug.enabled: 1
+      proxy.config.diags.debug.tags: "zig_dsl"
+    inline_config_files:
+      internal.zig: |
+        const ats = @import("ats");
+
+        const legacy = ats.plugin("header_rewrite.so", .{"legacy.conf"});
+        const cachekey = ats.plugin("cachekey.so", .{"--include-headers=@Tag"});
+
+        pub fn remap(req: ats.ClientRequest) void {
+            req.setHeader("X-From-Client", .{ "[", req.header("@Tag"), "]" });
+            req.setHeader("@Tag", .{ "tag-", req.path() });
+            req.setHeader("@Gone", "1");
+            req.rmHeader("@gone");
+            legacy.run();
+            if (req.header("@From-Legacy").eql("legacy")) {
+                req.setHeader("X-From-Legacy", "seen");
+            }
+            cachekey.run();
+        }
+
+        pub fn send_request(sreq: ats.ServerRequest, req: ats.ClientRequest) void {
+            sreq.setHeader("X-Tag-Request", .{ "[", req.header("@Tag"), "][", req.header("@Gone"), "]" });
+        }
+
+        pub fn read_response(sresp: ats.ServerResponse) void {
+            sresp.setHeader("X-From-Origin", .{ "[", sresp.header("@Origin"), "]" });
+            sresp.setHeader("@Stored", "kept");
+        }
+
+        pub fn send_response(resp: ats.ClientResponse, req: ats.ClientRequest) void {
+            resp.setHeader("X-Tag-Response", req.header("@Tag"));
+            resp.setHeader("X-Stored", .{ "[", resp.header("@Stored"), "]" });
+            resp.setHeader("X-Cache", ats.cacheStatus());
+            resp.setHeader("X-Cache-Key", ats.cacheKey());
+        }
+      legacy.conf: |
+        set-header X-Tag-Legacy %{HEADER:@Tag}
+        set-header @From-Legacy "legacy"
+    remap_config:
+      - "map http://internal.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=internal.zig"
+    log_validation:
+      traffic_out:
+        excludes:
+          - expression: "plan stopped"
+            description: "The rules must complete on every transaction"
+      diags_log:
+        contains:
+          - expression: "stripped 1 internal @ headers from client request"
+            description: "The client's forged header must arrive for its absence to mean anything"
+          - expression: "stripped 1 internal @ headers from origin response"
+            description: "The origin's forged header must arrive too"
+
+sessions:
+  - transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-internal-miss]]}}
+        client-request:
+          method: GET
+          url: /obj
+          version: "1.1"
+          headers: {fields: [[Host, internal.example], ["@Tag", forged]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-From-Client, {value: "[]", as: equal}]
+              - [X-Tag-Legacy, {value: tag-obj, as: equal}]
+              - [X-From-Legacy, {value: seen, as: equal}]
+              - [X-Tag-Request, {value: "[tag-obj][]", as: equal}]
+              - ["@Tag", {as: absent}]
+              - ["@From-Legacy", {as: absent}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"], ["@Origin", forged]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-From-Origin, {value: "[]", as: equal}]
+              - [X-Tag-Response, {value: tag-obj, as: equal}]
+              - [X-Stored, {value: "[kept]", as: equal}]
+              - [X-Cache, {value: miss, as: equal}]
+              - [X-Cache-Key, {value: "@Tag:tag-obj", as: contains}]
+              - ["@Stored", {as: absent}]
+              - ["@Origin", {as: absent}]
+
+      # What read_response set is stored with the object.
+      - all: {headers: {fields: [[uuid, zig-dsl-internal-hit]]}}
+        client-request:
+          method: GET
+          url: /obj
+          version: "1.1"
+          headers: {fields: [[Host, internal.example]]}
+          delay: 200ms
+        proxy-request:
+          expect: absent
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Tag-Response, {value: tag-obj, as: equal}]
+              - [X-Stored, {value: "[kept]", as: equal}]
+              - [X-Cache, {value: hit-fresh, as: equal}]
+              - ["@Stored", {as: absent}]
