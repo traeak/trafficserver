@@ -1,0 +1,169 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# A state carries a value from hook to hook of one transaction, and two
+# zig_dsl instances in one rule's plugin chain share a state by its name.
+# tier.zig sets "tier" in remap; report.zig declares the same state under
+# another constant, reads it in remap and send_response, and sets "fetched"
+# in read_response, which runs only when the origin is asked. The second
+# transaction is a cache hit on the same session: its "fetched" is unset,
+# so states don't outlive their transaction.
+
+urtest:
+  description: "Verify zig_dsl ats.state() across hooks and chained instances"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-state-origin"}
+  client: {name: "zig-dsl-state-client"}
+  ats:
+    name: "zig-dsl-state-ts"
+    process_config: {enable_cache: true}
+    inline_config_files:
+      tier.zig: |
+        const ats = @import("ats");
+        const tier = ats.state("tier");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            tier.set("gold");
+            if (req.header("X-Plan").exists()) {
+                tier.set(.{ "plan-", req.header("X-Plan") });
+            }
+            if (req.header("X-Anonymous").exists()) {
+                tier.clear();
+            }
+        }
+      report.zig: |
+        const ats = @import("ats");
+        const level = ats.state("tier");
+        const fetched = ats.state("fetched");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (level.exists()) {
+                req.setHeader("X-Tier-Seen", level);
+            }
+        }
+
+        pub fn read_response(resp: ats.ServerResponse) void {
+            if (resp.status().in(200, 299)) {
+                fetched.set("origin");
+            }
+        }
+
+        pub fn send_response(resp: ats.ClientResponse) void {
+            if (level.startsWith("plan-")) {
+                resp.setHeader("X-Paid", "yes");
+            }
+            if (level.exists()) {
+                resp.setHeader("X-Tier", level);
+            }
+            if (fetched.exists()) {
+                resp.setHeader("X-Fetched", fetched);
+            }
+        }
+    remap_config:
+      - "map http://state.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=tier.zig @plugin=zig_dsl.so @pparam=report.zig"
+
+sessions:
+  - transactions:
+      # A miss: report.zig reads tier.zig's state in remap and
+      # send_response, and its own from read_response.
+      - all: {headers: {fields: [[uuid, zig-dsl-state-miss]]}}
+        client-request:
+          method: GET
+          url: /obj
+          version: "1.1"
+          headers: {fields: [[Host, state.example]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Tier-Seen, {value: gold, as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Tier, {value: gold, as: equal}]
+              - [X-Fetched, {value: origin, as: equal}]
+              - [X-Paid, {as: absent}]
+
+      # A hit on the same session runs no read_response, and starts with
+      # no states, so "fetched" is unset; remap set "tier" again.
+      - all: {headers: {fields: [[uuid, zig-dsl-state-hit]]}}
+        client-request:
+          method: GET
+          url: /obj
+          version: "1.1"
+          headers: {fields: [[Host, state.example]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Tier, {value: gold, as: equal}]
+              - [X-Fetched, {as: absent}]
+
+      # A value built from the request, tested in a later hook.
+      - all: {headers: {fields: [[uuid, zig-dsl-state-plan]]}}
+        client-request:
+          method: GET
+          url: /plan
+          version: "1.1"
+          headers: {fields: [[Host, state.example], [X-Plan, pro]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Tier-Seen, {value: plan-pro, as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Tier, {value: plan-pro, as: equal}]
+              - [X-Paid, {value: "yes", as: equal}]
+
+      # A cleared state doesn't exist.
+      - all: {headers: {fields: [[uuid, zig-dsl-state-cleared]]}}
+        client-request:
+          method: GET
+          url: /anonymous
+          version: "1.1"
+          headers: {fields: [[Host, state.example], [X-Anonymous, "1"]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Tier-Seen, {as: absent}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [Last-Modified, "Mon, 01 Jan 2024 00:00:00 GMT"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Tier, {as: absent}]
+              - [X-Fetched, {value: origin, as: equal}]

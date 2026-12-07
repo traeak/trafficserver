@@ -1,0 +1,108 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# setOriginTimeout against an origin that waits two seconds to answer. A
+# half-second inactivity or active timeout, set in remap or, for the
+# inactivity one, in send_request, gives up on it with a 504; without one,
+# the client waits for the 200.
+
+urtest:
+  description: "Verify zig_dsl setOriginTimeout cuts off a slow origin"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-timeout-origin"}
+  client: {name: "zig-dsl-timeout-client"}
+  ats:
+    name: "zig-dsl-timeout-ts"
+    inline_config_files:
+      timeout.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.path().startsWith("inactive/")) {
+                ats.setOriginTimeout(.inactive, 500);
+            }
+            if (req.path().startsWith("active/")) {
+                ats.setOriginTimeout(.active, 500);
+            }
+        }
+
+        pub fn send_request(req: ats.ClientRequest) void {
+            if (req.path().startsWith("late/")) {
+                ats.setOriginTimeout(.inactive, 500);
+            }
+        }
+    remap_config:
+      - "map http://timeout.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=timeout.zig"
+
+sessions:
+  - transactions:
+      # No timeout set: the client gets the slow 200.
+      - all: {headers: {fields: [[uuid, zig-dsl-timeout-none]]}}
+        client-request:
+          method: GET
+          url: /patient
+          version: "1.1"
+          headers: {fields: [[Host, timeout.example]]}
+        server-response:
+          delay: 2s
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+  - transactions:
+      # Nothing from the origin for half a second.
+      - all: {headers: {fields: [[uuid, zig-dsl-timeout-inactive]]}}
+        client-request:
+          method: GET
+          url: /inactive/a
+          version: "1.1"
+          headers: {fields: [[Host, timeout.example]]}
+        server-response:
+          delay: 2s
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 504
+  - transactions:
+      # The exchange takes over half a second.
+      - all: {headers: {fields: [[uuid, zig-dsl-timeout-active]]}}
+        client-request:
+          method: GET
+          url: /active/a
+          version: "1.1"
+          headers: {fields: [[Host, timeout.example]]}
+        server-response:
+          delay: 2s
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 504
+  - transactions:
+      # The inactivity timeout set in send_request.
+      - all: {headers: {fields: [[uuid, zig-dsl-timeout-late]]}}
+        client-request:
+          method: GET
+          url: /late/a
+          version: "1.1"
+          headers: {fields: [[Host, timeout.example]]}
+        server-response:
+          delay: 2s
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 504

@@ -1,0 +1,71 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# Time conditions read the proxy's clock in UTC. The clock is not under the
+# test's control, so each test either always holds or never does: a year
+# from 2000 on, every hour of the day, and the year 1999.
+
+urtest:
+  description: "Verify zig_dsl ats.now() conditions against the real clock"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-time-origin"}
+  client: {name: "zig-dsl-time-client"}
+  ats:
+    name: "zig-dsl-time-ts"
+    process_config: {enable_cache: false}
+    inline_config_files:
+      time.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (ats.now().year().in(2000, 9999) and ats.now().month().in(1, 12)) {
+                req.setHeader("X-Year", "now");
+            }
+            if (ats.now().year().eql(1999)) {
+                req.setHeader("X-Year", "1999");
+            }
+        }
+
+        pub fn send_response(resp: ats.ClientResponse) void {
+            if (ats.now().hour().in(0, 23) and ats.now().weekday().in(0, 6)) {
+                resp.setHeader("X-Hour", "any");
+            }
+        }
+    remap_config:
+      - "map http://time.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=time.zig"
+
+sessions:
+  - transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-time]]}}
+        client-request:
+          method: GET
+          url: /page
+          version: "1.1"
+          headers: {fields: [[Host, time.example]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Year, {value: "now", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Hour, {value: "any", as: equal}]

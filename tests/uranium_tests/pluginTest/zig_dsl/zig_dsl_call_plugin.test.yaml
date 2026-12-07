@@ -1,0 +1,122 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# rules.zig calls header_rewrite.so, declared twice with different configurations. The origin and the
+# client see what each call did, and the header ops around the calls show where in the rules they ran.
+
+urtest:
+  description: "Verify zig_dsl rules call other remap plugins, conditionally and with redirects"
+  requires: {plugins: [zig_dsl.so, header_rewrite.so]}
+  server: {name: "zig-dsl-call-origin"}
+  client: {name: "zig-dsl-call-client"}
+  ats:
+    name: "zig-dsl-call-ts"
+    process_config: {enable_cache: false}
+    records_config:
+      proxy.config.diags.debug.enabled: 1
+      proxy.config.diags.debug.tags: "zig_dsl"
+    inline_config_files:
+      rules.zig: |
+        const ats = @import("ats");
+
+        // Each argument after the plugin path reaches it after the rule's from and to URLs.
+        const tag = ats.plugin("header_rewrite.so", .{"tag.conf"});
+        const redirect = ats.plugin("header_rewrite.so", .{"redirect.conf"});
+
+        pub fn remap(req: ats.ClientRequest) void {
+            req.setHeader("X-Before", "1");
+            if (req.header("X-Redirect").exists()) {
+                // A redirect ends the rules, so X-After-Redirect is never set.
+                redirect.run();
+                req.setHeader("X-After-Redirect", "1");
+            }
+            if (req.header("X-Call").exists()) {
+                tag.run();
+            }
+            req.setHeader("X-After", "1");
+        }
+      tag.conf: |
+        set-header X-Called "tag"
+      redirect.conf: |
+        set-redirect 302 "http://redirect.ex/"
+    remap_config:
+      - "map http://example.com/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=rules.zig"
+    log_validation:
+      traffic_out:
+        contains:
+          - expression: "loaded .*/rules.zig: [0-9]+ remap ops, 2 plugins"
+            description: "Both declared plugins must load with the rules"
+        excludes:
+          - expression: "plan stopped"
+            description: "The rules must complete on every transaction"
+
+sessions:
+  - transactions:
+      # The condition is false: the plugin is not called, and the ops around it run.
+      - all: {headers: {fields: [[uuid, zig-dsl-no-call]]}}
+        client-request:
+          method: GET
+          url: /a
+          version: "1.1"
+          headers: {fields: [[Host, example.com]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Before, {value: "1", as: equal}]
+              - [X-Called, {as: absent}]
+              - [X-After, {value: "1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response: {status: 200}
+
+      # The condition is true: the called plugin's header reaches the origin with the rules' own.
+      - all: {headers: {fields: [[uuid, zig-dsl-call]]}}
+        client-request:
+          method: GET
+          url: /b
+          version: "1.1"
+          headers: {fields: [[Host, example.com], [X-Call, "1"]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Before, {value: "1", as: equal}]
+              - [X-Called, {value: "tag", as: equal}]
+              - [X-After, {value: "1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response: {status: 200}
+
+      # The called plugin redirects: the client gets its 302 and the origin is never contacted.
+      - all: {headers: {fields: [[uuid, zig-dsl-redirect]]}}
+        client-request:
+          method: GET
+          url: /c
+          version: "1.1"
+          headers: {fields: [[Host, example.com], [X-Redirect, "1"], [X-Call, "1"]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 302
+          headers:
+            fields:
+              - [Location, {value: "http://redirect.ex/", as: equal}]

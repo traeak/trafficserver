@@ -1,0 +1,158 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# ats.setConfig changes a setting for one transaction, from remap or from a
+# later hook. Server and Via come from settings core reads only after the
+# rules ran: response_server_str, whose string core keeps by pointer, and
+# insert_response_via_str. late.zig sets the Server string after core built
+# the header.
+
+urtest:
+  description: "Verify zig_dsl's setConfig overrides settings for one transaction"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-config-origin"}
+  client: {name: "zig-dsl-config-client"}
+  ats:
+    name: "zig-dsl-config-ts"
+    process_config: {enable_cache: false}
+    records_config:
+      proxy.config.diags.debug.enabled: 1
+      proxy.config.diags.debug.tags: "zig_dsl"
+      proxy.config.http.response_server_str: "ATS-default"
+    inline_config_files:
+      config.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.header("X-Edge").exists()) {
+                // Not a setting in any version: loads, warns, and does nothing.
+                ats.setConfig("proxy.config.http.not_in_this_version", 1);
+                ats.setConfig("proxy.config.http.response_server_str", "zig-edge");
+            }
+        }
+
+        pub fn send_request(req: ats.ClientRequest) void {
+            if (req.header("X-Via").exists()) {
+                ats.setConfig("proxy.config.http.insert_response_via_str", 1);
+            }
+        }
+      late.zig: |
+        const ats = @import("ats");
+
+        pub fn send_response() void {
+            ats.setConfig("proxy.config.http.response_server_str", "too-late");
+        }
+    remap_config:
+      - "map http://config.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=config.zig"
+      - "map http://late.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=late.zig"
+    log_validation:
+      traffic_out:
+        contains:
+          - expression: "loaded .*/config.zig: 4 remap ops, 0 plugins, 3 hook ops"
+            description: "The rules load with their setConfig calls"
+      diags_log:
+        contains:
+          - expression: "WARNING: .*config.zig:6:9: this traffic_server cannot override proxy.config.http.not_in_this_version; setConfig skips it"
+            description: "A setting this server lacks is skipped with a warning"
+
+sessions:
+  - transactions:
+      # No condition holds: the server's own settings apply.
+      - all: {headers: {fields: [[uuid, zig-dsl-config-default]]}}
+        client-request:
+          method: GET
+          url: /a
+          version: "1.1"
+          headers: {fields: [[Host, config.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Server, {value: ATS-default, as: equal}]
+              - [Via, {as: absent}]
+
+      # Set in remap: a string setting.
+      - all: {headers: {fields: [[uuid, zig-dsl-config-server]]}}
+        client-request:
+          method: GET
+          url: /b
+          version: "1.1"
+          headers: {fields: [[Host, config.example], [X-Edge, "1"]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Server, {value: zig-edge, as: equal}]
+              - [Via, {as: absent}]
+
+      # Set in send_request: an integer setting.
+      - all: {headers: {fields: [[uuid, zig-dsl-config-via]]}}
+        client-request:
+          method: GET
+          url: /c
+          version: "1.1"
+          headers: {fields: [[Host, config.example], [X-Via, "1"]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Server, {value: ATS-default, as: equal}]
+              - [Via, {as: present}]
+
+      # The overrides belong to their transaction: the next one is back to the
+      # server's settings.
+      - all: {headers: {fields: [[uuid, zig-dsl-config-after]]}}
+        client-request:
+          method: GET
+          url: /d
+          version: "1.1"
+          headers: {fields: [[Host, config.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Server, {value: ATS-default, as: equal}]
+              - [Via, {as: absent}]
+
+      # Core built the Server header before send_response ran.
+      - all: {headers: {fields: [[uuid, zig-dsl-config-late]]}}
+        client-request:
+          method: GET
+          url: /e
+          version: "1.1"
+          headers: {fields: [[Host, late.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Server, {value: ATS-default, as: equal}]

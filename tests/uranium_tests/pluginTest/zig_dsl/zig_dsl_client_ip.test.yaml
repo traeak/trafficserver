@@ -1,0 +1,64 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# The client address: a range test the loopback client is in, one it is not
+# in, and the address as a header value.
+
+urtest:
+  description: "Verify zig_dsl client address tests and values"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-client-ip-origin"}
+  client: {name: "zig-dsl-client-ip-client"}
+  ats:
+    name: "zig-dsl-client-ip-ts"
+    process_config: {enable_cache: false}
+    inline_config_files:
+      client_ip.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.clientIp().inCidr(.{ "127.0.0.0/8", "::1" })) {
+                req.setHeader("X-Loopback", "1");
+            }
+            if (req.clientIp().inCidr("10.0.0.0/8")) {
+                req.setHeader("X-Ten", "1");
+            }
+            req.setHeader("X-Client-Ip", req.clientIp());
+        }
+    remap_config:
+      - "map http://client-ip.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=client_ip.zig"
+
+sessions:
+  - transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-client-ip]]}}
+        client-request:
+          method: GET
+          url: /
+          version: "1.1"
+          headers: {fields: [[Host, client-ip.example]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Loopback, {value: "1", as: equal}]
+              - [X-Ten, {as: absent}]
+              - [X-Client-Ip, {value: "127.0.0.1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200

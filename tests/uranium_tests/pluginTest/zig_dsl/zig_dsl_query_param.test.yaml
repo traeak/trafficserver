@@ -1,0 +1,108 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# Query parameters: a condition and a value read from the client's query,
+# the query the origin gets with tracking parameters removed and one set,
+# and one with only listed parameters kept, every one removed leaving no '?'.
+
+urtest:
+  description: "Verify zig_dsl query parameter tests, values and changes"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-query-param-origin"}
+  client: {name: "zig-dsl-query-param-client"}
+  ats:
+    name: "zig-dsl-query-param-ts"
+    process_config: {enable_cache: false}
+    inline_config_files:
+      query_param.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.queryParam("v").eql("2")) {
+                req.setHeader("X-Version", "2");
+            }
+            req.setHeader("X-Next", req.queryParam("next").decoded());
+            if (req.path().startsWith("search")) {
+                req.keepQueryParams(.{ "q", "page" });
+            } else {
+                req.rmQueryParam(.{ "utm_source", "utm_medium" });
+                req.setQueryParam("edge", "1");
+            }
+        }
+    remap_config:
+      - "map http://query.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=query_param.zig"
+
+sessions:
+  - transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-query-param]]}}
+        client-request:
+          method: GET
+          url: /items?v=2&utm_source=mail&next=%2Fcart&%75tm_medium=x&edge=0
+          version: "1.1"
+          headers:
+            fields:
+              - [Host, query.example]
+        proxy-request:
+          url:
+            - [path, {value: /items, as: equal}]
+            - [query, {value: "v=2&next=%2Fcart&edge=1", as: equal}]
+          headers:
+            fields:
+              - [X-Version, {value: "2", as: equal}]
+              - [X-Next, {value: "/cart", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+
+      - all: {headers: {fields: [[uuid, zig-dsl-query-param-keep]]}}
+        client-request:
+          method: GET
+          url: /search?q=zig&sid=1&page=2
+          version: "1.1"
+          headers:
+            fields:
+              - [Host, query.example]
+        proxy-request:
+          url:
+            - [path, {value: /search, as: equal}]
+            - [query, {value: "q=zig&page=2", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+
+      - all: {headers: {fields: [[uuid, zig-dsl-query-param-none]]}}
+        client-request:
+          method: GET
+          url: /search?sid=1
+          version: "1.1"
+          headers:
+            fields:
+              - [Host, query.example]
+        proxy-request:
+          url:
+            - [path, {value: /search, as: equal}]
+            - [query, {as: absent}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200

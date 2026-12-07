@@ -1,0 +1,116 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# The hooks with the cache on. A cache hit never reaches the origin, so
+# send_request and read_response don't run for it. A change read_response
+# made is stored with the response, and send_response runs for every response:
+# the cache hit, and an error response Traffic Server builds itself.
+
+urtest:
+  description: "Verify which zig_dsl hooks run on cache hits and error responses"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-cache-origin"}
+  client: {name: "zig-dsl-cache-client"}
+  ats:
+    name: "zig-dsl-cache-ts"
+    process_config: {enable_cache: true}
+    records_config:
+      proxy.config.http.connect_attempts_max_retries: 0
+    inline_config_files:
+      cache.zig: |
+        const ats = @import("ats");
+
+        pub fn send_request(sreq: ats.ServerRequest) void {
+            sreq.setHeader("X-Sent", "1");
+        }
+
+        pub fn read_response(resp: ats.ServerResponse) void {
+            resp.setHeader("X-Read", "stored");
+        }
+
+        pub fn send_response(resp: ats.ClientResponse, req: ats.ClientRequest) void {
+            resp.setHeader("X-Echo", req.header("X-Req"));
+        }
+    remap_config:
+      - "map http://cache.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=cache.zig"
+      # Nothing listens on port 1, so Traffic Server answers with its own error.
+      - "map http://dead.example/ http://127.0.0.1:1/ @plugin=zig_dsl.so @pparam=cache.zig"
+
+sessions:
+  - transactions:
+      # A miss: every hook runs, and the response is cached with X-Read.
+      - all: {headers: {fields: [[uuid, zig-dsl-cache-miss]]}}
+        client-request:
+          method: GET
+          url: /object
+          version: "1.1"
+          headers: {fields: [[Host, cache.example], [X-Req, one]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Sent, {value: "1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, max-age=300]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Read, {value: stored, as: equal}]
+              - [X-Echo, {value: one, as: equal}]
+
+      # A hit: the origin is not contacted, X-Read comes from the cache, and
+      # send_response runs again with this request's value.
+      - all: {headers: {fields: [[uuid, zig-dsl-cache-hit]]}}
+        client-request:
+          method: GET
+          url: /object
+          version: "1.1"
+          headers: {fields: [[Host, cache.example], [X-Req, two]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3]]}
+          content: {encoding: plain, data: xyz}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Read, {value: stored, as: equal}]
+              - [X-Echo, {value: two, as: equal}]
+
+      # Traffic Server's own error response still goes through send_response.
+      - all: {headers: {fields: [[uuid, zig-dsl-cache-error]]}}
+        client-request:
+          method: GET
+          url: /error
+          version: "1.1"
+          headers: {fields: [[Host, dead.example], [X-Req, three]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 502
+          headers:
+            fields:
+              - [X-Echo, {value: three, as: equal}]
+              - [X-Read, {as: absent}]

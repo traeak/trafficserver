@@ -1,0 +1,157 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# setHttpCntl's cache controls. A response read_response marks no-store is
+# never stored, so the same request misses again. A POST, which core neither
+# looks up nor stores, is cached when remap marks the request and the
+# response cacheable. A response like the no-store one but unmarked is the
+# control: the second request hits.
+
+urtest:
+  description: "Verify zig_dsl setHttpCntl's cache controls"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-http-cntl-origin"}
+  client: {name: "zig-dsl-http-cntl-client"}
+  ats:
+    name: "zig-dsl-http-cntl-ts"
+    process_config: {enable_cache: true}
+    inline_config_files:
+      http_cntl.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.path().startsWith("post/")) {
+                ats.setHttpCntl(.req_cacheable, true);
+                ats.setHttpCntl(.resp_cacheable, true);
+            }
+        }
+
+        pub fn read_response(resp: ats.ServerResponse) void {
+            if (resp.header("X-No-Store").exists()) {
+                ats.setHttpCntl(.server_no_store, true);
+            }
+        }
+
+        pub fn send_response(resp: ats.ClientResponse) void {
+            resp.setHeader("X-Cache", ats.cacheStatus());
+        }
+    remap_config:
+      - "map http://cntl.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=http_cntl.zig"
+
+sessions:
+  - transactions:
+      # The control: stored on the miss.
+      - all: {headers: {fields: [[uuid, zig-dsl-http-cntl-stored-1]]}}
+        client-request:
+          method: GET
+          url: /stored
+          version: "1.1"
+          headers: {fields: [[Host, cntl.example], [Content-Length, 0]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+      # Then a hit.
+      - all: {headers: {fields: [[uuid, zig-dsl-http-cntl-stored-2]]}}
+        client-request:
+          method: GET
+          url: /stored
+          version: "1.1"
+          headers: {fields: [[Host, cntl.example], [Content-Length, 0]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: hit-fresh, as: equal}]
+      # Marked no-store in read_response.
+      - all: {headers: {fields: [[uuid, zig-dsl-http-cntl-nostore-1]]}}
+        client-request:
+          method: GET
+          url: /nostore
+          version: "1.1"
+          headers: {fields: [[Host, cntl.example], [Content-Length, 0]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [X-No-Store, "1"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+      # Not stored, so the origin answers again.
+      - all: {headers: {fields: [[uuid, zig-dsl-http-cntl-nostore-2]]}}
+        client-request:
+          method: GET
+          url: /nostore
+          version: "1.1"
+          headers: {fields: [[Host, cntl.example], [Content-Length, 0]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"], [X-No-Store, "1"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+      # A POST marked cacheable is stored on the miss.
+      - all: {headers: {fields: [[uuid, zig-dsl-http-cntl-post-1]]}}
+        client-request:
+          method: POST
+          url: /post/a
+          version: "1.1"
+          headers: {fields: [[Host, cntl.example], [Content-Length, 0]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: miss, as: equal}]
+      # Then a hit.
+      - all: {headers: {fields: [[uuid, zig-dsl-http-cntl-post-2]]}}
+        client-request:
+          method: POST
+          url: /post/a
+          version: "1.1"
+          headers: {fields: [[Host, cntl.example], [Content-Length, 0]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 3], [Cache-Control, "max-age=300"]]}
+          content: {encoding: plain, data: abc}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Cache, {value: hit-fresh, as: equal}]

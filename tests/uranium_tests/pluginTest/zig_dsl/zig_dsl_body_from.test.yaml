@@ -1,0 +1,273 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# setBodyFrom in read_response: the client gets the body of an internal
+# fetch in place of the origin's. The origin is keyed by URL, since the
+# fetches carry no uuid.
+
+urtest:
+  description: "Verify zig_dsl setBodyFrom answers with a fetched body"
+  requires: {plugins: [zig_dsl.so]}
+  server:
+    name: "zig-dsl-body-from-origin"
+    process_config: {other_args: "--format {url}"}
+  client:
+    name: "zig-dsl-body-from-client"
+    process_config:
+      keys: "from-404 from-override from-200 from-absent from-down from-binary from-chunked from-large from-large-chunked from-self"
+  ats:
+    name: "zig-dsl-body-from-ts"
+    process_config: {enable_cache: false}
+    # Small, so a fetched page can be larger than core would send.
+    records_config:
+      proxy.config.body_factory.response_max_size: 64
+    inline_config_files:
+      body_from.zig: |
+        const ats = @import("ats");
+
+        pub fn read_response(resp: ats.ServerResponse, req: ats.ClientRequest) void {
+            if (resp.header("X-Loop").eql("1")) {
+                resp.setBodyFrom("http://errors.example/page/self");
+            } else if (req.path().eql("override")) {
+                resp.setBodyFrom("http://errors.example/404.json", "application/problem+json");
+            } else if (req.path().startsWith("page/")) {
+                resp.setBodyFrom(.{ "http://errors.example/", req.header("X-Error-Page") });
+            }
+        }
+    remap_config:
+      - "map http://body.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=body_from.zig"
+      # Runs the same rules, on the fetch itself.
+      - "map http://errors.example/page/ http://127.0.0.1:{SERVER_HTTP_PORT}/errors-page/ @plugin=zig_dsl.so @pparam=body_from.zig"
+      - "map http://errors.example/down http://127.0.0.1:{UNUSED_PORT}/down"
+      - "map http://errors.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/errors/"
+
+sessions:
+  - transactions:
+      # The origin's 404 stays, with the fetched body and its type.
+      - all: {headers: {fields: [[uuid, from-404]]}}
+        client-request:
+          method: GET
+          url: /page/missing
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Error-Page, 404.json]]}
+        server-response: &not-found
+          status: 404
+          headers: {fields: [[Content-Length, 13], [Content-Type, text/plain]]}
+          content: {data: "404 Not Found", size: 13}
+        proxy-response: &custom-not-found
+          status: 404
+          headers: {fields: [[Content-Type, {value: application/json, as: equal}]]}
+          content:
+            verify: {value: "{\"error\": \"custom\"}\n", as: equal}
+
+      # A content type replaces the fetched one.
+      - all: {headers: {fields: [[uuid, from-override]]}}
+        client-request:
+          method: GET
+          url: /override
+          version: "1.1"
+          headers: {fields: [[Host, body.example]]}
+        server-response: *not-found
+        proxy-response:
+          status: 404
+          headers: {fields: [[Content-Type, {value: application/problem+json, as: equal}]]}
+          content:
+            verify: {value: "{\"error\": \"custom\"}\n", as: equal}
+
+      # A status that isn't an error becomes 500.
+      - all: {headers: {fields: [[uuid, from-200]]}}
+        client-request:
+          method: GET
+          url: /page/ok
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Error-Page, 404.json]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 6]]}
+          content: {data: "200 OK", size: 6}
+        proxy-response:
+          status: 500
+          headers: {fields: [[Content-Type, {value: application/json, as: equal}]]}
+          content:
+            verify: {value: "{\"error\": \"custom\"}\n", as: equal}
+
+      # The fetch answers 404, so the origin's response goes through.
+      - all: {headers: {fields: [[uuid, from-absent]]}}
+        client-request:
+          method: GET
+          url: /page/absent
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Error-Page, absent]]}
+        server-response: *not-found
+        proxy-response: &origin-not-found
+          status: 404
+          headers: {fields: [[Content-Type, {value: text/plain, as: equal}]]}
+          content:
+            verify: {value: "404 Not Found", as: equal}
+
+      # The fetch's origin is down, so the origin's response goes through.
+      - all: {headers: {fields: [[uuid, from-down]]}}
+        client-request:
+          method: GET
+          url: /page/down
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Error-Page, down]]}
+        server-response: *not-found
+        proxy-response: *origin-not-found
+
+      # A body with a NUL arrives whole.
+      - all: {headers: {fields: [[uuid, from-binary]]}}
+        client-request:
+          method: GET
+          url: /page/binary
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Error-Page, binary]]}
+        server-response: *not-found
+        proxy-response:
+          status: 404
+          content:
+            verify: {value: "BeforeNUL\0AfterNUL_AAAAAAAAAAAAAAAAAAAAAAAA", as: equal}
+
+      # A body the origin chunks arrives whole.
+      - all: {headers: {fields: [[uuid, from-chunked]]}}
+        client-request:
+          method: GET
+          url: /page/chunked
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Error-Page, chunked]]}
+        server-response: *not-found
+        proxy-response:
+          status: 404
+          content:
+            verify: {value: "chunked page", as: equal}
+
+      # A page larger than core sends: refused at its Content-Length, and
+      # chunked, as it arrives. The origin's response goes through.
+      - all: {headers: {fields: [[uuid, from-large]]}}
+        client-request:
+          method: GET
+          url: /page/large
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Error-Page, large]]}
+        server-response: *not-found
+        proxy-response: *origin-not-found
+
+      - all: {headers: {fields: [[uuid, from-large-chunked]]}}
+        client-request:
+          method: GET
+          url: /page/large-chunked
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Error-Page, large-chunked]]}
+        server-response: *not-found
+        proxy-response: *origin-not-found
+
+      # The fetch runs the same rules, and its response asks for the same
+      # fetch, which an internal request doesn't start; without that, each
+      # fetch would start another.
+      - all: {headers: {fields: [[uuid, from-self]]}}
+        client-request:
+          method: GET
+          url: /self
+          version: "1.1"
+          headers: {fields: [[Host, body.example]]}
+        server-response:
+          status: 404
+          headers: {fields: [[Content-Length, 13], [X-Loop, 1]]}
+          content: {data: "404 Not Found", size: 13}
+        proxy-response:
+          status: 404
+          content:
+            verify: {value: "self page", as: equal}
+
+      # What the fetches get from the origin.
+      - all: {headers: {fields: [[uuid, fetch-404-json]]}}
+        client-request:
+          method: GET
+          url: /errors/404.json
+          version: "1.1"
+          headers: {fields: [[Host, errors.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 20], [Content-Type, application/json]]}
+          content: {data: "{\"error\": \"custom\"}\n", size: 20}
+
+      - all: {headers: {fields: [[uuid, fetch-absent]]}}
+        client-request:
+          method: GET
+          url: /errors/absent
+          version: "1.1"
+          headers: {fields: [[Host, errors.example]]}
+        server-response:
+          status: 404
+          headers: {fields: [[Content-Length, 9]]}
+          content: {data: "not there", size: 9}
+
+      - all: {headers: {fields: [[uuid, fetch-binary]]}}
+        client-request:
+          method: GET
+          url: /errors/binary
+          version: "1.1"
+          headers: {fields: [[Host, errors.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 43]]}
+          content: {data: "BeforeNUL\0AfterNUL_AAAAAAAAAAAAAAAAAAAAAAAA", size: 43}
+
+      - all: {headers: {fields: [[uuid, fetch-chunked]]}}
+        client-request:
+          method: GET
+          url: /errors/chunked
+          version: "1.1"
+          headers: {fields: [[Host, errors.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Transfer-Encoding, chunked]]}
+          content: {data: "chunked page", size: 12}
+
+      - all: {headers: {fields: [[uuid, fetch-large]]}}
+        client-request:
+          method: GET
+          url: /errors/large
+          version: "1.1"
+          headers: {fields: [[Host, errors.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 65]]}
+          content: {size: 65}
+
+      - all: {headers: {fields: [[uuid, fetch-large-chunked]]}}
+        client-request:
+          method: GET
+          url: /errors/large-chunked
+          version: "1.1"
+          headers: {fields: [[Host, errors.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Transfer-Encoding, chunked]]}
+          content: {size: 65}
+
+      - all: {headers: {fields: [[uuid, fetch-self]]}}
+        client-request:
+          method: GET
+          url: /errors-page/self
+          version: "1.1"
+          headers: {fields: [[Host, errors.example]]}
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 9], [X-Loop, 1]]}
+          content: {data: "self page", size: 9}

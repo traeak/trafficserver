@@ -1,0 +1,83 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# setCookieAttribute on the origin's Set-Cookie fields: read_response sets
+# SameSite on one cookie and Secure on all; send_response adds a Domain
+# built from the request, which an empty one leaves out, and removes
+# HttpOnly from one cookie.
+
+urtest:
+  description: "Verify zig_dsl setCookieAttribute edits Set-Cookie fields"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-cookie-attr-origin"}
+  client: {name: "zig-dsl-cookie-attr-client"}
+  ats:
+    name: "zig-dsl-cookie-attr-ts"
+    inline_config_files:
+      cookie_attr.zig: |
+        const ats = @import("ats");
+
+        pub fn read_response(resp: ats.ServerResponse) void {
+            resp.setCookieAttribute("sid", "SameSite", "Lax");
+            resp.setCookieAttribute(null, "Secure", true);
+        }
+
+        pub fn send_response(resp: ats.ClientResponse, req: ats.ClientRequest) void {
+            resp.setCookieAttribute(null, "Domain", req.header("X-Domain"));
+            resp.setCookieAttribute("tracking", "HttpOnly", false);
+        }
+    remap_config:
+      - "map http://cookie.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=cookie_attr.zig"
+
+sessions:
+  - transactions:
+      # Two cookies, and a Domain from the request.
+      - client-request:
+          method: GET
+          url: /login
+          version: "1.1"
+          headers: {fields: [[Host, cookie.example], [uuid, zig-dsl-cookie-attr-login], [X-Domain, example.com]]}
+        server-response:
+          status: 200
+          headers:
+            fields:
+              - [Content-Length, 0]
+              - [Set-Cookie, "sid=1; SameSite=None; Path=/"]
+              - [Set-Cookie, "tracking=2; HttpOnly"]
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Set-Cookie, {value: ["sid=1; SameSite=Lax; Path=/; Secure; Domain=example.com", "tracking=2; Secure; Domain=example.com"], as: equal}]
+      # No X-Domain: an empty value adds no Domain.
+      - client-request:
+          method: GET
+          url: /lang
+          version: "1.1"
+          headers: {fields: [[Host, cookie.example], [uuid, zig-dsl-cookie-attr-lang]]}
+        server-response:
+          status: 200
+          headers:
+            fields:
+              - [Content-Length, 0]
+              - [Set-Cookie, "lang=en"]
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Set-Cookie, {value: ["lang=en; Secure"], as: equal}]

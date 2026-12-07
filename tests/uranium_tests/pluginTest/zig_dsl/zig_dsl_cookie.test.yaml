@@ -1,0 +1,93 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# Cookies: a condition and a value read from the client's Cookie header,
+# and the header the origin gets with one cookie removed and one set. A
+# request may carry several Cookie fields, as HTTP/2 clients send them: reads
+# look through all of them, and a change joins them into one.
+
+urtest:
+  description: "Verify zig_dsl cookie tests, values and changes"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-cookie-origin"}
+  client: {name: "zig-dsl-cookie-client"}
+  ats:
+    name: "zig-dsl-cookie-ts"
+    process_config: {enable_cache: false}
+    inline_config_files:
+      cookie.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.cookie("beta").eql("1")) {
+                req.setHeader("X-Beta", "1");
+            }
+            req.setHeader("X-Session", req.cookie("session"));
+            req.rmCookie("tracking");
+            req.setCookie("edge", "1");
+        }
+    remap_config:
+      - "map http://cookie.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=cookie.zig"
+
+sessions:
+  - transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-cookie]]}}
+        client-request:
+          method: GET
+          url: /
+          version: "1.1"
+          headers:
+            fields:
+              - [Host, cookie.example]
+              - [Cookie, "session=abc; tracking=xyz; beta=1"]
+        proxy-request:
+          headers:
+            fields:
+              - [X-Beta, {value: "1", as: equal}]
+              - [X-Session, {value: "abc", as: equal}]
+              - [Cookie, {value: "session=abc; beta=1; edge=1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+
+      # Three Cookie fields: beta is read from the second, tracking is
+      # removed from it, and the origin gets a single joined field.
+      - all: {headers: {fields: [[uuid, zig-dsl-cookie-fields]]}}
+        client-request:
+          method: GET
+          url: /
+          version: "1.1"
+          headers:
+            fields:
+              - [Host, cookie.example]
+              - [Cookie, "session=abc"]
+              - [Cookie, "tracking=xyz; beta=1"]
+              - [Cookie, "theme=dark"]
+        proxy-request:
+          headers:
+            fields:
+              - [X-Beta, {value: "1", as: equal}]
+              - [X-Session, {value: "abc", as: equal}]
+              - [Cookie, {value: "session=abc; beta=1; theme=dark; edge=1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200

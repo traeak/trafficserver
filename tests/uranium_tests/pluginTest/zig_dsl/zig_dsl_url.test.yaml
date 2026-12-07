@@ -1,0 +1,154 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# URL changes at remap. The rule maps to a port nothing listens on, so a
+# request reaches the origin only if setPort moved it; finish_remap then
+# rebuilds the Host header from the changed host and port. X-Path feeds a
+# client header into setPath, which must fail rather than put a space in the
+# origin request line. setUrl replaces the whole URL, and X-Url feeds it a
+# client header naming a user, which must fail rather than reach the origin.
+
+urtest:
+  description: "Verify zig_dsl changes the request URL at remap"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-url-origin"}
+  client: {name: "zig-dsl-url-client"}
+  ats:
+    name: "zig-dsl-url-ts"
+    process_config: {enable_cache: false}
+    records_config:
+      proxy.config.http.connect_attempts_max_retries: 0
+    inline_config_files:
+      url.zig: |
+        const ats = @import("ats");
+
+        pub const on_error = .fail_closed;
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.header("X-Live").exists()) {
+                req.setHost("localhost");
+                req.setPort({SERVER_HTTP_PORT});
+            }
+            if (req.path().startsWith("legacy/")) {
+                req.setPath("/v2/items");
+                req.setQuery(.{ "from=", req.query() });
+            }
+            if (req.header("X-Path").exists()) {
+                req.setPath(.{ "p/", req.header("X-Path") });
+            }
+            if (req.path().startsWith("whole/")) {
+                req.setUrl(.{ "http://localhost:{SERVER_HTTP_PORT}/v3/", req.path(), req.querySuffix() });
+            }
+            if (req.header("X-Url").exists()) {
+                req.setUrl(req.header("X-Url"));
+            }
+            req.setHeader("X-Seen-Url", .{ req.scheme(), "://", req.host(), ":", req.port(), "/", req.path() });
+        }
+    remap_config:
+      - "map http://url.example/ http://127.0.0.1:{UNUSED_PORT}/ @plugin=zig_dsl.so @pparam=url.zig"
+
+sessions:
+  - transactions:
+      # No change: the request goes to the dead port.
+      - all: {headers: {fields: [[uuid, zig-dsl-url-dead]]}}
+        client-request:
+          method: GET
+          url: /a
+          version: "1.1"
+          headers: {fields: [[Host, url.example]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 502
+
+      # Host and port move the request to the origin; path and query change.
+      - all: {headers: {fields: [[uuid, zig-dsl-url-moved]]}}
+        client-request:
+          method: GET
+          url: /legacy/old?id=7
+          version: "1.1"
+          headers: {fields: [[Host, url.example], [X-Live, "1"]]}
+        proxy-request:
+          url:
+            - [path, {value: /v2/items, as: equal}]
+            - [query, {value: "from=id=7", as: equal}]
+          headers:
+            fields:
+              # The port is the origin's, or the request would not be here.
+              - [Host, {value: "localhost:", as: prefix}]
+              - [X-Seen-Url, {value: "http://localhost:", as: prefix}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+
+      # A client value with a space can't become the path: the rules fail
+      # closed and the origin is never asked.
+      - all: {headers: {fields: [[uuid, zig-dsl-url-injection]]}}
+        client-request:
+          method: GET
+          url: /b
+          version: "1.1"
+          headers: {fields: [[Host, url.example], [X-Live, "1"], [X-Path, "x HTTP/1.1"]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 500
+
+      # setUrl moves the request to the origin and keeps the query.
+      - all: {headers: {fields: [[uuid, zig-dsl-url-whole]]}}
+        client-request:
+          method: GET
+          url: /whole/x?id=7
+          version: "1.1"
+          headers: {fields: [[Host, url.example]]}
+        proxy-request:
+          url:
+            - [path, {value: /v3/whole/x, as: equal}]
+            - [query, {value: "id=7", as: equal}]
+          headers:
+            fields:
+              - [Host, {value: "localhost:", as: prefix}]
+              - [X-Seen-Url, {value: "http://localhost:", as: prefix}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+
+      # A client URL naming a user fails the rules, closed.
+      - all: {headers: {fields: [[uuid, zig-dsl-url-whole-injection]]}}
+        client-request:
+          method: GET
+          url: /c
+          version: "1.1"
+          headers: {fields: [[Host, url.example], [X-Live, "1"], [X-Url, "http://localhost@evil.example/"]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 500

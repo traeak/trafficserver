@@ -200,6 +200,7 @@ directory of the |TS| source tree. Experimental plugins can be compiled by passi
    Wasm <wasm.en>
    Prefetch <prefetch.en>
    Transaction Box(TxnBox) <txn_box/index.en>
+   Zig DSL <zig_dsl.en>
 
 :doc:`Abuse Shield <abuse_shield.en>`
    Unified connection and request abuse protection.
@@ -312,3 +313,6 @@ directory of the |TS| source tree. Experimental plugins can be compiled by passi
 
 :doc:`Transaction Box(TxnBox) <txn_box/index.en>`
    Transaction Box, or TxnBox, is an Apache Traffic Server plugin to manipulate transactions.
+
+:doc:`Zig DSL <zig_dsl.en>`
+   Header and status rules in a small Zig-syntax language, checked when they load, that can also call other remap plugins.

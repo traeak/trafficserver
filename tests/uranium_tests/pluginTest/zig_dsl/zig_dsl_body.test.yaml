@@ -1,0 +1,192 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# Bodies. In remap, respond answers the client with a status, body and
+# content type before contacting the origin; an empty body leaves core's own
+# page. In send_response, setBody replaces the body of a response core made
+# itself, such as a redirect, and leaves a body from the origin alone.
+# X-Set-Body asks send_response to try. On chain.example a header_rewrite
+# redirect follows zig_dsl in the same rule; respond must keep it from running.
+
+urtest:
+  description: "Verify zig_dsl respond in remap and setBody in send_response"
+  requires: {plugins: [zig_dsl.so, header_rewrite.so]}
+  server: {name: "zig-dsl-body-origin"}
+  client: {name: "zig-dsl-body-client"}
+  ats:
+    name: "zig-dsl-body-ts"
+    process_config: {enable_cache: false}
+    inline_config_files:
+      body.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.path().eql("health")) {
+                req.respond(200, "ok", "text/plain");
+            } else if (req.path().startsWith("deny/")) {
+                req.respond(403, .{ "{\"denied\":\"", req.path(), "\"}" }, "application/json");
+            } else if (req.path().eql("default")) {
+                req.respond(403, "", "text/plain");
+            } else if (req.path().eql("moved")) {
+                req.redirect(302, "https://www.example.com/");
+            }
+            req.setHeader("X-Remap-Continued", "1");
+        }
+
+        pub fn send_response(resp: ats.ClientResponse, req: ats.ClientRequest) void {
+            resp.setHeader("X-Send-Response", "1");
+            if (req.header("X-Set-Body").exists()) {
+                resp.setBody("replaced", "text/plain");
+            }
+        }
+      chained.conf: |
+        set-redirect 302 http://chained.example/
+    remap_config:
+      - "map http://body.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=body.zig"
+      - "map http://chain.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=body.zig @plugin=header_rewrite.so @pparam=chained.conf"
+
+sessions:
+  - transactions:
+      # A literal answer: the origin is never asked.
+      - all: {headers: {fields: [[uuid, zig-dsl-body-health]]}}
+        client-request:
+          method: GET
+          url: /health
+          version: "1.1"
+          headers: {fields: [[Host, body.example]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Content-Type, {value: "text/plain", as: equal}]
+              - [Content-Length, {value: "2", as: equal}]
+              - [X-Send-Response, {value: "1", as: equal}]
+          content:
+            verify: {value: "ok", as: equal}
+
+      # A body built from the request, with its own content type.
+      - all: {headers: {fields: [[uuid, zig-dsl-body-deny]]}}
+        client-request:
+          method: GET
+          url: /deny/x
+          version: "1.1"
+          headers: {fields: [[Host, body.example]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 403
+          headers:
+            fields:
+              - [Content-Type, {value: "application/json", as: equal}]
+              - [Content-Length, {value: "19", as: equal}]
+          content:
+            verify: {value: "{\"denied\":\"deny/x\"}", as: equal}
+
+      # An empty body: core's own page for the status.
+      - all: {headers: {fields: [[uuid, zig-dsl-body-default]]}}
+        client-request:
+          method: GET
+          url: /default
+          version: "1.1"
+          headers: {fields: [[Host, body.example]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 403
+          headers:
+            fields:
+              - [Content-Type, {value: "text/html", as: contains}]
+
+      # setBody replaces the body of a redirect core generated.
+      - all: {headers: {fields: [[uuid, zig-dsl-body-redirect]]}}
+        client-request:
+          method: GET
+          url: /moved
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Set-Body, "1"]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 302
+          headers:
+            fields:
+              - [Location, {value: "https://www.example.com/", as: equal}]
+              - [Content-Type, {value: "text/plain", as: equal}]
+              - [Content-Length, {value: "8", as: equal}]
+          content:
+            verify: {value: "replaced", as: equal}
+
+      # A body from the origin is left as it is.
+      - all: {headers: {fields: [[uuid, zig-dsl-body-origin]]}}
+        client-request:
+          method: GET
+          url: /page
+          version: "1.1"
+          headers: {fields: [[Host, body.example], [X-Set-Body, "1"]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Remap-Continued, {value: "1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 11], [Content-Type, text/html]]}
+          content: {encoding: plain, data: origin-body, size: 11}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [Content-Type, {value: "text/html", as: equal}]
+              - [Content-Length, {value: "11", as: equal}]
+              - [X-Send-Response, {value: "1", as: equal}]
+          content:
+            verify: {value: "origin-body", as: equal}
+
+      # The answer stands: the plugin after zig_dsl in the rule doesn't run.
+      - all: {headers: {fields: [[uuid, zig-dsl-body-chained]]}}
+        client-request:
+          method: GET
+          url: /deny/x
+          version: "1.1"
+          headers: {fields: [[Host, chain.example]]}
+        proxy-request:
+          expect: absent
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0], [Connection, close]]}
+        proxy-response:
+          status: 403
+          headers:
+            fields:
+              - [Location, {as: absent}]
+              - [Content-Type, {value: "application/json", as: equal}]
+          content:
+            verify: {value: "{\"denied\":\"deny/x\"}", as: equal}
