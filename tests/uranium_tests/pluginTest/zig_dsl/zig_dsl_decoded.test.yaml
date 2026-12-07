@@ -1,0 +1,85 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# A rule on the decoded path catches an escaped request the raw path misses,
+# and a decoded value reaches the origin with escaped controls still escaped.
+# An escaped '?' stays escaped too, so a decoded path placed in a whole URL
+# can't give the origin request a query of the client's choosing.
+
+urtest:
+  description: "Verify zig_dsl percent-decoding with decoded()"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-decoded-origin"}
+  client: {name: "zig-dsl-decoded-client"}
+  ats:
+    name: "zig-dsl-decoded-ts"
+    process_config: {enable_cache: false}
+    inline_config_files:
+      decoded.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (req.path().decoded().startsWith("private/")) {
+                req.setHeader("X-Decoded-Private", "1");
+            }
+            if (req.path().startsWith("private/")) {
+                req.setHeader("X-Raw-Private", "1");
+            }
+            req.setHeader("X-Decoded-Query", req.query().decoded());
+            if (req.path().startsWith("move/")) {
+                req.setUrl(.{ "http://localhost:{SERVER_HTTP_PORT}/moved/", req.path().decoded() });
+            }
+        }
+    remap_config:
+      - "map http://decoded.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=decoded.zig"
+
+sessions:
+  - transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-decoded]]}}
+        client-request:
+          method: GET
+          url: /pr%69vate/x?q=a%2Fb%0D%0A
+          version: "1.1"
+          headers: {fields: [[Host, decoded.example]]}
+        proxy-request:
+          headers:
+            fields:
+              - [X-Decoded-Private, {value: "1", as: equal}]
+              - [X-Raw-Private, {as: absent}]
+              - [X-Decoded-Query, {value: "q=a/b%0D%0A", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+
+      - all: {headers: {fields: [[uuid, zig-dsl-decoded-set-url]]}}
+        client-request:
+          method: GET
+          url: /move/a%3Fadmin=1
+          version: "1.1"
+          headers: {fields: [[Host, decoded.example]]}
+        proxy-request:
+          url:
+            - [path, {value: /moved/move/a%3Fadmin=1, as: equal}]
+            - [query, {as: absent}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
