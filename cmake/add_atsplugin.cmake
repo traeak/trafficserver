@@ -44,6 +44,10 @@ function(verify_remap_plugin target)
       NAME verify_remap_${target} COMMAND $<TARGET_FILE:traffic_server> -C
                                           "verify_remap_plugin $<TARGET_FILE:${target}>"
     )
+    # traffic_server changes into its root at startup, and the configured install
+    # prefix may not exist yet (it fails on macOS without an install), so run the
+    # check from the build tree.
+    set_tests_properties(verify_remap_${target} PROPERTIES ENVIRONMENT "TS_ROOT=${CMAKE_BINARY_DIR}")
   endif()
 endfunction()
 
@@ -53,11 +57,15 @@ function(verify_global_plugin target)
       NAME verify_global_${target} COMMAND $<TARGET_FILE:traffic_server> -C
                                            "verify_global_plugin $<TARGET_FILE:${target}>"
     )
+    # Run from the build tree, as in verify_remap_plugin.
+    set_tests_properties(verify_global_${target} PROPERTIES ENVIRONMENT "TS_ROOT=${CMAKE_BINARY_DIR}")
     # Process the optional suppression file parameter.
     set(suppression_file ${ARGV1})
     if(suppression_file)
-      set_tests_properties(
-        verify_global_${target} PROPERTIES ENVIRONMENT "LSAN_OPTIONS=suppressions=${suppression_file}"
+      set_property(
+        TEST verify_global_${target}
+        APPEND
+        PROPERTY ENVIRONMENT "LSAN_OPTIONS=suppressions=${suppression_file}"
       )
     endif()
   endif()

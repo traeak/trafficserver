@@ -1,0 +1,143 @@
+#  Licensed to the Apache Software Foundation (ASF) under one
+#  or more contributor license agreements.  See the NOTICE file
+#  distributed with this work for additional information
+#  regarding copyright ownership.  The ASF licenses this file
+#  to you under the Apache License, Version 2.0 (the
+#  "License"); you may not use this file except in compliance
+#  with the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+meta: {version: "1.0"}
+
+# What zig_dsl reads about the transaction's connections, its next hop and
+# its remap rule, from a real client and origin: the addresses and ports on
+# both sides, the client's protocol stack, the next hop, the rule's URLs, a
+# control's state and whether the request is internal.
+
+urtest:
+  description: "Verify zig_dsl connection, next hop and remap rule reads"
+  requires: {plugins: [zig_dsl.so]}
+  server: {name: "zig-dsl-connection-origin"}
+  client: {name: "zig-dsl-connection-client"}
+  ats:
+    name: "zig-dsl-connection-ts"
+    process_config: {enable_cache: false}
+    inline_config_files:
+      connection.zig: |
+        const ats = @import("ats");
+
+        pub fn remap(req: ats.ClientRequest) void {
+            if (!ats.isInternal()) {
+                req.setHeader("X-External", "1");
+            }
+            if (req.localIp().inCidr(.{ "127.0.0.0/8", "::1" })) {
+                req.setHeader("X-Local-Loopback", "1");
+            }
+            req.setHeader("X-Local-Ip", req.localIp());
+            if (req.localPort().gt(0)) {
+                req.setHeader("X-Local-Port-Set", "1");
+            }
+            if (req.clientPort().gt(0)) {
+                req.setHeader("X-Client-Port-Set", "1");
+            }
+            req.setHeader("X-Stack", req.protocolStack());
+            if (!req.protocolStack().contains("tls/")) {
+                req.setHeader("X-Plain", "1");
+            }
+            req.setHeader("X-From", .{ ats.fromUrl(.scheme), "://", ats.fromUrl(.host), "/", ats.fromUrl(.path) });
+            req.setHeader("X-To-Host", ats.toUrl(.host));
+            req.setHeader("X-From-Url", ats.fromUrl(.url));
+            req.setHeader("X-To-Url", ats.toUrl(.url));
+            if (ats.httpCntl(.logging)) {
+                req.setHeader("X-Logging", "1");
+            }
+        }
+
+        pub fn send_request(sreq: ats.ServerRequest) void {
+            sreq.setHeader("X-Server-Ip", ats.serverIp());
+            sreq.setHeader("X-Outbound-Ip", ats.outboundIp());
+            sreq.setHeader("X-Next-Hop", ats.nextHopHost());
+            if (ats.nextHopPort().gt(0)) {
+                sreq.setHeader("X-Next-Hop-Port-Set", "1");
+            }
+            sreq.setHeader("X-Server-Url", .{ ats.serverUrl(.scheme), "://", ats.serverUrl(.host), "/", ats.serverUrl(.path), "?", ats.serverUrl(.query) });
+            sreq.setHeader("X-Server-Port", ats.serverUrl(.port));
+            sreq.setHeader("X-Server-Whole-Url", ats.serverUrl(.url));
+        }
+
+        pub fn send_response(resp: ats.ClientResponse, req: ats.ClientRequest) void {
+            if (ats.serverIp().inCidr(.{ "127.0.0.0/8", "::1" })) {
+                resp.setHeader("X-Origin-Loopback", "1");
+            }
+            // Loopback's numbers vary, so each is checked for a sane range:
+            // under a second, a timeout, a window, and nothing to send
+            // again. All four need TCP_INFO, which Linux and FreeBSD have.
+            if (req.tcpInfo(.rtt).lt(1000000)) {
+                resp.setHeader("X-Tcp-Rtt", "1");
+            }
+            if (req.tcpInfo(.rto).gt(0)) {
+                resp.setHeader("X-Tcp-Rto", "1");
+            }
+            if (req.tcpInfo(.snd_cwnd).gt(0)) {
+                resp.setHeader("X-Tcp-Cwnd", "1");
+            }
+            if (req.tcpInfo(.retrans).eql(0)) {
+                resp.setHeader("X-Tcp-Retrans", "1");
+            }
+        }
+    remap_config:
+      - "map http://connection.example/ http://127.0.0.1:{SERVER_HTTP_PORT}/ @plugin=zig_dsl.so @pparam=connection.zig"
+
+sessions:
+  - transactions:
+      - all: {headers: {fields: [[uuid, zig-dsl-connection]]}}
+        client-request:
+          method: GET
+          url: /items?id=7
+          version: "1.1"
+          headers: {fields: [[Host, connection.example]]}
+        proxy-request:
+          headers:
+            fields:
+              # Sent to an origin, the URL is the path and query alone, as
+              # header_rewrite's SERVER-URL reads it: no host, and the
+              # scheme's port rather than the origin's.
+              - [X-Server-Url, {value: "http:///items?id=7", as: equal}]
+              - [X-Server-Port, {value: "80", as: equal}]
+              # The whole URL is as the origin gets it: no scheme either.
+              - [X-Server-Whole-Url, {value: "/items?id=7", as: equal}]
+              - [X-From-Url, {value: "http://connection.example/", as: equal}]
+              - [X-To-Url, {value: "http://127.0.0.1:", as: prefix}]
+              - [X-External, {value: "1", as: equal}]
+              - [X-Local-Loopback, {value: "1", as: equal}]
+              - [X-Local-Ip, {value: "127.0.0.1", as: equal}]
+              - [X-Local-Port-Set, {value: "1", as: equal}]
+              - [X-Client-Port-Set, {value: "1", as: equal}]
+              - [X-Stack, {value: "http/1.1,tcp,ipv4", as: equal}]
+              - [X-Plain, {value: "1", as: equal}]
+              - [X-From, {value: "http://connection.example/", as: equal}]
+              - [X-To-Host, {value: "127.0.0.1", as: equal}]
+              - [X-Logging, {value: "1", as: equal}]
+              - [X-Server-Ip, {value: "127.0.0.1", as: equal}]
+              - [X-Outbound-Ip, {value: "127.0.0.1", as: equal}]
+              - [X-Next-Hop, {value: "127.0.0.1", as: equal}]
+              - [X-Next-Hop-Port-Set, {value: "1", as: equal}]
+        server-response:
+          status: 200
+          headers: {fields: [[Content-Length, 0]]}
+        proxy-response:
+          status: 200
+          headers:
+            fields:
+              - [X-Origin-Loopback, {value: "1", as: equal}]
+              - [X-Tcp-Rtt, {value: "1", as: equal}]
+              - [X-Tcp-Rto, {value: "1", as: equal}]
+              - [X-Tcp-Cwnd, {value: "1", as: equal}]
+              - [X-Tcp-Retrans, {value: "1", as: equal}]
