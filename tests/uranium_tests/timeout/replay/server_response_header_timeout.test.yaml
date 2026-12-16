@@ -17,7 +17,7 @@
 meta:
   version: "1.0"
 
-autest:
+urtest:
   description: 'Verify proxy.config.http.server_response_header_timeout on new and reused origin connections'
 
   server:

@@ -281,7 +281,7 @@ HttpSM::get_server_connect_timeout()
 ink_hrtime
 HttpSM::get_server_response_header_timeout()
 {
-  if (t_state.txn_conf->server_response_header_timeout > 0) {
+  if (0 < t_state.txn_conf->server_response_header_timeout) {
     return HRTIME_SECONDS(t_state.txn_conf->server_response_header_timeout);
   }
   return get_server_inactivity_timeout();
@@ -7043,6 +7043,10 @@ HttpSM::setup_transform_to_server_transfer()
   tunnel.add_consumer(server_entry->vc, post_transform_info.vc, &HttpSM::tunnel_handler_post_server, HttpTunnelType_t::HTTP_SERVER,
                       "http server post");
   server_entry->in_tunnel = true;
+
+  // The response header timeout is armed when the request header is sent.  Use the inactivity timeout while the
+  // transformed body is sent; tunnel_handler_post() restores the response header timeout once the body is done.
+  server_txn->set_inactivity_timeout(get_server_inactivity_timeout());
 
   tunnel.tunnel_run(p);
 }
